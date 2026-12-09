@@ -1,0 +1,80 @@
+{
+  "name": "wavy-trade-journal",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "electron/main.js",
+  "description": "Wavy Trade Journal (WTJ) — Local Swing Trading Journal & Portfolio Tracker",
+  "author": "Wavyu",
+  "scripts": {
+    "dev": "concurrently \"npm.cmd run dev:server\" \"npm.cmd run dev:client\"",
+    "dev:server": "node server/index.js",
+    "dev:client": "npm.cmd --prefix client run dev",
+    "build": "npm.cmd --prefix client run build",
+    "start": "node server/index.js",
+    "desktop:dev": "npm.cmd run build && npx.cmd electron .",
+    "dist:win": "npm.cmd run build && npx.cmd electron-builder --win nsis",
+    "dist:win:dir": "npm.cmd run build && npx.cmd electron-builder --win --dir"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "electron-updater": "^6.8.11",
+    "express": "^5.1.0"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "electron": "^45.6.2",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.wavyu.wavytradejournal",
+    "productName": "Wavy Trade Journal",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "asar": true,
+    "files": [
+      "electron/**/*",
+      "server/**/*",
+      "client/dist/**/*",
+      "build/icon.*",
+      "package.json",
+      "!data/**",
+      "!.agents/**",
+      "!scripts/**",
+      "!release/**",
+      "!*.bat"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "deleteAppDataOnUninstall": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Wavy Trade Journal",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "installerHeaderIcon": "build/icon.ico",
+      "artifactName": "Wavy-Trade-Journal-Setup-${version}.exe"
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "Wavyu",
+        "repo": "wavy-trade-journal"
+      }
+    ]
+  }
+}

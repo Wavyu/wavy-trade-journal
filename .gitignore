@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+client/node_modules/
+
+# Build outputs
+client/dist/
+release/
+
+# Local private data & runtime logs (NEVER commit)
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+ibkr-flex.json
+
+# Private strategy skills & agent files
+.agents/
+
+# Environment & OS files
+.env
+.env.*
+.DS_Store
+Thumbs.db

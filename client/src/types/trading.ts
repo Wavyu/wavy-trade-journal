@@ -1,0 +1,298 @@
+export type TradeStatus = 'OPEN' | 'PARTIAL' | 'CLOSED';
+export type Timeframe = '1H' | '4H' | '1D' | '4H+1D';
+export type EntryLineType = 'HTF_MIN' | 'HTF_LTF_CONFLUENCE' | 'SAFE_LINE' | 'LTF_ONLY';
+export type MarketStructure = 'BULLISH_ACCUM' | 'BEARISH_ACCUM' | 'NEUTRAL';
+export type AnalystRating = 'Strong Buy' | 'Buy' | 'Neutral' | 'Sell';
+export type ExitReason =
+  | '10 EMA Rule'
+  | '21 EMA Rule'
+  | '50 EMA Rule'
+  | 'Reversal Warning Sign'
+  | 'TP Safe 50%'
+  | 'TP Max Hit'
+  | '-5% Stop Loss'
+  | 'Manual/Sentiment';
+
+export interface PortfolioConfig {
+  id: number;
+  total_capital: number;
+  swing_target_pct: number;
+  etf_target_pct: number;
+  cash_target_pct: number;
+  base_max_pos_pct: number;
+  onboarding_completed?: boolean;
+  updated_at: string;
+}
+
+export interface EtfHolding {
+  id: number;
+  ticker: string;
+  name: string;
+  shares: number;
+  avg_cost: number;
+  value_usd: number;
+  notes: string;
+  updated_at: string;
+}
+
+export interface OversizedPosition {
+  id: number;
+  ticker: string;
+  beta_1y: number;
+  deployedUsd: number;
+  pctOfSwingPool: number;
+  maxAllowedPct: number;
+}
+
+export interface CorrelationConflict {
+  type: 'Sector' | 'Correlation Group';
+  label: string;
+  tickers: string[];
+}
+
+export interface PortfolioMetrics {
+  totalCapital: number;
+  swingTargetPct: number;
+  etfTargetPct: number;
+  cashTargetPct: number;
+  baseMaxPosPct: number;
+  swingTargetUsd: number;
+  swingDeployedUsd: number;
+  swingAvailableUsd: number;
+  swingActualPct: number;
+  etfTargetUsd: number;
+  etfActualUsd: number;
+  etfActualPct: number;
+  cashTargetUsd: number;
+  cashActualUsd: number;
+  cashActualPct: number;
+  activeCount: number;
+  oversizedPositions: OversizedPosition[];
+  correlationConflicts: CorrelationConflict[];
+}
+
+export interface PortfolioSummary {
+  config: PortfolioConfig;
+  etfs: EtfHolding[];
+  metrics: PortfolioMetrics;
+}
+
+export interface TradeExecution {
+  id: number;
+  trade_id: number;
+  execution_type: 'PARTIAL_EXIT' | 'EMA_BUYBACK';
+  execution_date: string;
+  price: number;
+  shares: number;
+  pct_of_position: number | null;
+  ema_level: string | null;
+  realized_pnl_usd: number;
+  notes: string;
+  created_at: string;
+}
+
+export interface Trade {
+  id: number;
+  ticker: string;
+  company_name: string;
+  sector: string;
+  correlation_group: string;
+  status: TradeStatus;
+  timeframe: Timeframe;
+  entry_date: string;
+  entry_price: number;
+  current_price: number;
+  position_size_usd: number;
+  shares: number;
+  remaining_shares: number;
+  market_cap_m: number;
+  beta_1y: number;
+  analyst_rating: AnalystRating;
+  rsi_14: number;
+  dd_score: number;
+  fear_greed_index: number | null;
+  entry_line_type: EntryLineType;
+  htf_bounce_confirmed: boolean;
+  ltf_confluence: boolean;
+  no_body_cross_confirmed: boolean;
+  historical_respects_count: number;
+  local_low_price: number | null;
+  bounce_5pct_confirmed: boolean;
+  l1_price: number | null;
+  h1_price: number | null;
+  l2_price: number | null;
+  h2_price: number | null;
+  l3_price: number | null;
+  below_vrvp_poc: boolean;
+  vrvp_poc_price: number | null;
+  below_3ema: boolean;
+  market_structure: MarketStructure;
+  volume_absorption: boolean;
+  ssl_sweep: boolean;
+  clear_low_vol_setup: boolean;
+  tp_safe_price: number | null;
+  tp_max_price: number | null;
+  stop_loss_price: number;
+  secondary_ltf_stop_price: number | null;
+  ema10_under_2days: boolean;
+  ema21_failed_close: boolean;
+  ema50_hit_magnet: boolean;
+  exit_date: string | null;
+  exit_price: number | null;
+  realized_pnl_usd: number;
+  realized_pnl_pct: number;
+  r_multiple: number;
+  exit_reason: ExitReason | null;
+  sold_too_early: boolean;
+  reversed_after_exit: boolean;
+  dd_notes: string;
+  reddit_key_stats: string;
+  team_checked: boolean;
+  lessons_learned: string;
+  entry_chart_path: string | null;
+  exit_chart_path: string | null;
+  is_demo: boolean;
+  ibkr_source?: boolean;
+  ibkr_trade_ids?: string;
+  created_at: string;
+  updated_at: string;
+  executions: TradeExecution[];
+}
+
+export interface IbkrSyncSummaryShort {
+  accountMasked: string;
+  navUsd: number;
+  etfsCount: number;
+  openCount: number;
+  closedCount: number;
+}
+
+export interface IbkrConfigStatus {
+  configured: boolean;
+  tokenMasked: string;
+  queryId: string;
+  etfTickers: string[];
+  syncCapital: boolean;
+  importClosedTrades: boolean;
+  lastSyncAt: string | null;
+  lastSyncSummary: IbkrSyncSummaryShort | null;
+  dataDir: string;
+  isExternalDataDir: boolean;
+  tokenEncrypted?: boolean;
+  encryptionAvailable?: boolean;
+  encryptionBackend?: string;
+  tokenDecryptFailed?: boolean;
+}
+
+export interface IbkrSyncResult {
+  dryRun: boolean;
+  accountMasked: string;
+  fromDate: string;
+  toDate: string;
+  navUsd: number;
+  cashUsd: number;
+  capitalUpdate: { from: number; to: number; willUpdate: boolean };
+  etfsUpdated: Array<{
+    ticker: string;
+    name: string;
+    shares: number;
+    avgCost: number;
+    valueUsd: number;
+    action: 'update' | 'create';
+  }>;
+  openSwings: Array<{
+    ticker: string;
+    companyName: string;
+    action: 'update' | 'create';
+    entryDate: string;
+    shares: number;
+    entryPrice: number;
+    currentPrice: number;
+    positionSizeUsd: number;
+  }>;
+  closedSwings: Array<{
+    ticker: string;
+    companyName: string;
+    action: 'close_existing' | 'import_closed';
+    entryDate: string;
+    exitDate: string;
+    entryPrice: number;
+    exitPrice: number;
+    shares: number;
+    positionSizeUsd: number;
+    realizedPnlUsd: number;
+  }>;
+  skippedCount: number;
+}
+
+export interface MarketSnapshot {
+  ticker: string;
+  companyName: string;
+  sector: string;
+  currentPrice: number;
+  currency: string;
+  exchange: string;
+  marketCapM: number | null;
+  beta1y: number | null;
+  analystRating: AnalystRating | null;
+  rsi14: number | null;
+  ema10: number | null;
+  ema21: number | null;
+  ema50: number | null;
+  below3Ema: boolean;
+  fundamentalsAvailable: boolean;
+  fetchedAt: string;
+}
+
+export interface MarketRefreshResult {
+  updated: Array<{
+    ticker: string;
+    currentPrice: number;
+    rsi14: number | null;
+    ema10: number | null;
+    ema21: number | null;
+    ema50: number | null;
+  }>;
+  failed: Array<{ ticker: string; error: string }>;
+}
+
+export type TradeFormData = Omit<
+  Trade,
+  | 'id'
+  | 'status'
+  | 'shares'
+  | 'remaining_shares'
+  | 'exit_date'
+  | 'exit_price'
+  | 'realized_pnl_usd'
+  | 'realized_pnl_pct'
+  | 'r_multiple'
+  | 'exit_reason'
+  | 'created_at'
+  | 'updated_at'
+  | 'executions'
+>;
+
+export const ENTRY_LINE_LABELS: Record<EntryLineType, { label: string; short: string; color: string }> = {
+  HTF_MIN: { label: 'HTF Yellow Min Line (L1-L2-L3)', short: 'HTF Yellow Min', color: '#A1A1AA' },
+  HTF_LTF_CONFLUENCE: { label: 'HTF + LTF Green Confluence', short: 'HTF + LTF Green', color: '#30D158' },
+  SAFE_LINE: { label: 'Red Dashed Safe Line (Riskier Buy)', short: 'Red Safe Line', color: '#FF453A' },
+  LTF_ONLY: { label: 'LTF Green Line Only (Quick Play)', short: 'LTF Only', color: '#64D2FF' },
+};
+
+export const EXIT_REASONS: ExitReason[] = [
+  'Reversal Warning Sign',
+  '10 EMA Rule',
+  '21 EMA Rule',
+  '50 EMA Rule',
+  'TP Safe 50%',
+  'TP Max Hit',
+  '-5% Stop Loss',
+  'Manual/Sentiment',
+];
+
+export interface MonthlyNote {
+  month_key: string;
+  content: string;
+  updated_at: string;
+}
