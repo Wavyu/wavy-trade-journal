@@ -15,10 +15,11 @@ const APP_URL = 'http://localhost:3001';
 const HEALTH_URL = `${APP_URL}/api/health`;
 
 const PRIVATE_DATA_DIR =
+  process.env.WTJ_DATA_DIR ||
   process.env.APEXSWING_DATA_DIR ||
   (process.env.LOCALAPPDATA
-    ? path.join(process.env.LOCALAPPDATA, 'ApexSwing')
-    : path.join(os.homedir(), '.apexswing'));
+    ? path.join(process.env.LOCALAPPDATA, 'WavyTradeJournal')
+    : path.join(os.homedir(), '.wavy-trade-journal'));
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -46,6 +47,12 @@ function migrateWorkspaceDataToPrivateDir() {
       log(`WAL checkpoint warning (continuing copy): ${err?.message || String(err)}`);
     }
     fs.copyFileSync(sourceDb, targetDb);
+
+    const sourceIbkr = path.join(DATA_DIR, 'ibkr-flex.json');
+    const targetIbkr = path.join(PRIVATE_DATA_DIR, 'ibkr-flex.json');
+    if (fs.existsSync(sourceIbkr) && !fs.existsSync(targetIbkr)) {
+      fs.copyFileSync(sourceIbkr, targetIbkr);
+    }
 
     if (fs.existsSync(sourceUploads)) {
       for (const file of fs.readdirSync(sourceUploads)) {
@@ -83,6 +90,7 @@ async function main() {
       windowsHide: true,
       env: {
         ...process.env,
+        WTJ_DATA_DIR: PRIVATE_DATA_DIR,
         APEXSWING_DATA_DIR: PRIVATE_DATA_DIR,
       },
     });

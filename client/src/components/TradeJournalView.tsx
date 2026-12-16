@@ -7,32 +7,47 @@ import {
   Image as ImageIcon,
   Search,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import { calcDaysHeld, formatDateEu, formatPct, formatUsd } from '../lib/strategy';
-import { ENTRY_LINE_LABELS, EXIT_REASONS, type Trade } from '../types/trading';
+import { getBlurClass, usePrivacy } from '../lib/privacy';
+import { calcDaysHeld, formatDateEu, formatMoney, formatPct, formatPrice, toBaseAmount } from '../lib/strategy';
+import { ENTRY_LINE_LABELS, EXIT_REASONS, type PortfolioSummary, type Trade } from '../types/trading';
 
 interface TradeJournalViewProps {
   trades: Trade[];
+  portfolio?: PortfolioSummary | null;
+  showExamples?: boolean;
+  onSetShowExamples?: (next: boolean) => void;
   onRefresh: () => Promise<void>;
   onEditTrade: (trade: Trade) => void;
   onPreviewChart: (path: string) => void;
+  onOpenCsvImport?: () => void;
 }
 
 export function TradeJournalView({
   trades,
+  portfolio,
+  showExamples: controlledShowExamples,
+  onSetShowExamples,
   onRefresh,
   onEditTrade,
   onPreviewChart,
+  onOpenCsvImport,
 }: TradeJournalViewProps) {
+  const baseCurrency = portfolio?.metrics.baseCurrency || portfolio?.config.base_currency || 'USD';
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'OPEN' | 'PARTIAL' | 'CLOSED'>('ALL');
   const [lineFilter, setLineFilter] = useState<string>('ALL');
   const [ddFilter, setDdFilter] = useState<'ALL' | 'HOLDABLE' | 'MOMENTUM'>('ALL');
   const [exitFilter, setExitFilter] = useState<string>('ALL');
-  const [showExamples, setShowExamples] = useState(true);
-  const [expandedId, setExpandedId] = useState<number | null>(trades[0]?.id ?? null);
+  const [localShowExamples, setLocalShowExamples] = useState(false);
+  const showExamples = controlledShowExamples ?? localShowExamples;
+  const setShowExamples = onSetShowExamples ?? setLocalShowExamples;
+  const [expandedId, setExpandedId] = useState<number | null>(trades.find((t) => !t.is_demo)?.id ?? null);
+  const [deletingId, setDeletingId] = useState<number | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const demoCount = useMemo(() => trades.filter((t) => t.is_demo).length, [trades]);
 
@@ -44,7 +59,13 @@ export function TradeJournalView({
       if (lineFilter !== 'ALL' && t.entry_line_type !== lineFilter) return false;
       if (ddFilter === 'HOLDABLE' && t.dd_score < 6) return false;
       if (ddFilter === 'MOMENTUM' && t.dd_score >= 6) return false;
-      if (exitFilter !== 'ALL' && t.exit_reason !== exitFilter) return false;
+      if (exitFilter !== 'ALL') {
+        if (exitFilter === 'Stop Loss') {
+          if (t.exit_reason !== 'Stop Loss' && t.exit_reason !== '-5% Stop Loss') return false;
+        } else if (t.exit_reason !== exitFilter) {
+          return false;
+        }
+      }
       if (q) {
         const hay = `${t.ticker} ${t.company_name} ${t.sector} ${t.dd_notes} ${t.lessons_learned}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -54,9 +75,18 @@ export function TradeJournalView({
   }, [trades, search, statusFilter, lineFilter, ddFilter, exitFilter, showExamples]);
 
   const handleDelete = async (trade: Trade) => {
+    if (deletingId !== null) return;
     if (!window.confirm(`Delete trade ${trade.ticker} (${formatDateEu(trade.entry_date)}) permanently?`)) return;
-    await api.deleteTrade(trade.id);
-    await onRefresh();
+    setDeletingId(trade.id);
+    setActionError(null);
+    try {
+      await api.deleteTrade(trade.id);
+      await onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to delete trade');
+    } finally {
+      setDeletingId(null);
+    }
   };
 
   return (
@@ -132,7 +162,28 @@ export function TradeJournalView({
             <span>Show Examples ({demoCount})</span>
           </label>
         )}
+
+        {onOpenCsvImport && (
+          <button
+            type="button"
+            onClick={onOpenCsvImport}
+            className="btn-pro-ghost px-3 py-1.5 text-xs"
+            title="Import trade history from IBKR, Trade Republic, or any broker CSV"
+          >
+            <Upload className="h-3.5 w-3.5 text-[#A1A1AA]" />
+            <span>Import CSV</span>
+          </button>
+        )}
       </div>
+
+      {actionError && (
+        <div className="glass-panel flex items-center justify-between rounded-xl border-[#FF453A]/35 bg-[#FF453A]/10 px-4 py-2.5 text-xs text-[#FF6961]">
+          <span>{actionError}</span>
+          <button type="button" onClick={() => setActionError(null)} className="underline hover:text-white">
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Journal Table */}
       <div className="glass-panel overflow-hidden rounded-xl">
@@ -147,7 +198,7 @@ export function TradeJournalView({
                 <th className="px-3 py-3 text-right">Entry → Exit/Curr</th>
                 <th className="px-3 py-3 text-right">Size</th>
                 <th className="px-3 py-3 text-center">DD</th>
-                <th className="px-3 py-3 text-right">P&amp;L ($)</th>
+                <th className="px-3 py-3 text-right">P&amp;L</th>
                 <th className="px-3 py-3 text-right">Return / R</th>
                 <th className="px-3 py-3">Exit Reason</th>
                 <th className="px-4 py-3 text-right">Actions</th>
@@ -173,6 +224,7 @@ export function TradeJournalView({
                   <FragmentRow
                     key={t.id}
                     trade={t}
+                    baseCurrency={baseCurrency}
                     isExpanded={isExpanded}
                     days={days}
                     lineMeta={lineMeta}
@@ -180,7 +232,8 @@ export function TradeJournalView({
                     displayPct={displayPct}
                     onToggle={() => setExpandedId(isExpanded ? null : t.id)}
                     onEdit={() => onEditTrade(t)}
-                    onDelete={() => handleDelete(t)}
+                    onDelete={() => void handleDelete(t)}
+                    deleting={deletingId === t.id}
                     onPreviewChart={onPreviewChart}
                   />
                 );
@@ -202,6 +255,7 @@ export function TradeJournalView({
 
 function FragmentRow({
   trade: t,
+  baseCurrency,
   isExpanded,
   days,
   lineMeta,
@@ -210,9 +264,11 @@ function FragmentRow({
   onToggle,
   onEdit,
   onDelete,
+  deleting,
   onPreviewChart,
 }: {
   trade: Trade;
+  baseCurrency: string;
   isExpanded: boolean;
   days: number;
   lineMeta: { label: string; short: string; color: string };
@@ -221,8 +277,12 @@ function FragmentRow({
   onToggle: () => void;
   onEdit: () => void;
   onDelete: () => void;
+  deleting: boolean;
   onPreviewChart: (path: string) => void;
 }) {
+  const { blurPnl } = usePrivacy();
+  const tradeCur = t.currency || baseCurrency;
+  const isCrossCurrency = tradeCur !== baseCurrency;
   return (
     <>
       <tr onClick={onToggle} className="cursor-pointer transition-colors hover:bg-white/[0.035]">
@@ -266,12 +326,31 @@ function FragmentRow({
           </div>
         </td>
         <td className="px-3 py-3 text-right tabular-nums">
-          <span className="text-[#A1A1AA]">${t.entry_price.toFixed(2)}</span>
+          <span className="text-[#A1A1AA]">{formatPrice(t.entry_price, tradeCur)}</span>
           <span className="mx-1 text-[#636366]">→</span>
-          <span className="font-semibold text-[#F5F5F7]">${(t.exit_price ?? t.current_price).toFixed(2)}</span>
+          <span className="font-semibold text-[#F5F5F7]">{formatPrice(t.exit_price ?? t.current_price, tradeCur)}</span>
         </td>
         <td className="px-3 py-3 text-right tabular-nums text-[#D4D4D8]">
-          ${t.position_size_usd.toLocaleString()}
+          <div>
+            {formatMoney(t.position_size_usd, tradeCur, false, 0)}
+            {(t.fees_usd ?? 0) > 0 && (
+              <span
+                className="ml-1 text-[10px] font-normal text-[#C8A86B]/80"
+                title={
+                  t.fees_estimated
+                    ? 'Estimated IBKR commission — IBKR Flex sync will override with actual fee'
+                    : 'Recorded commission / fees'
+                }
+              >
+                (+{Number(t.fees_usd).toFixed(2)})
+              </span>
+            )}
+          </div>
+          {isCrossCurrency && (
+            <div className="text-[10px] text-[#636366]">
+              ≈ {formatMoney(toBaseAmount(t.position_size_usd, t.fx_rate_to_base), baseCurrency, false, 0)}
+            </div>
+          )}
         </td>
         <td className="px-3 py-3 text-center tabular-nums">
           <span className="rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[11px] text-[#D4D4D8]">
@@ -283,7 +362,17 @@ function FragmentRow({
             displayPnl >= 0 ? 'text-[#30D158]' : 'text-[#FF453A]'
           }`}
         >
-          {formatUsd(displayPnl, true)}
+          <div>
+            <span className={getBlurClass(blurPnl, 'md')}>{formatMoney(displayPnl, tradeCur, true)}</span>
+          </div>
+          {isCrossCurrency && (
+            <div className="text-[10px] font-normal text-[#8E8E93]">
+              ≈{' '}
+              <span className={getBlurClass(blurPnl, 'sm')}>
+                {formatMoney(toBaseAmount(displayPnl, t.fx_rate_to_base), baseCurrency, true)}
+              </span>
+            </div>
+          )}
         </td>
         <td className="px-3 py-3 text-right tabular-nums">
           <div className={`font-semibold ${displayPct >= 0 ? 'text-[#30D158]' : 'text-[#FF453A]'}`}>
@@ -313,8 +402,9 @@ function FragmentRow({
             </button>
             <button
               type="button"
+              disabled={deleting}
               onClick={onDelete}
-              className="rounded-md p-1.5 text-[#8E8E93] transition-colors hover:bg-[#FF453A]/15 hover:text-[#FF453A]"
+              className="rounded-md p-1.5 text-[#8E8E93] transition-colors hover:bg-[#FF453A]/15 hover:text-[#FF453A] disabled:opacity-40"
               title="Delete Trade"
             >
               <Trash2 className="h-3.5 w-3.5" />
@@ -343,7 +433,7 @@ function FragmentRow({
                   <AuditBadge ok={t.rsi_14 <= 45} label={`RSI ${t.rsi_14}`} />
                   <AuditBadge ok={t.analyst_rating === 'Strong Buy'} label={t.analyst_rating} />
                   <AuditBadge ok={t.bounce_5pct_confirmed} label="+5% Bounce" />
-                  <AuditBadge ok={t.below_vrvp_poc} label={`Below POC ${t.vrvp_poc_price ? `($${t.vrvp_poc_price})` : ''}`} />
+                  <AuditBadge ok={t.below_vrvp_poc} label={`Below POC ${t.vrvp_poc_price ? `(${formatPrice(t.vrvp_poc_price, tradeCur)})` : ''}`} />
                   <AuditBadge ok={t.below_3ema} label="Below 3-EMAs" />
                   <AuditBadge ok={t.historical_respects_count >= 3} label={`${t.historical_respects_count} Past Setups`} />
                   <AuditBadge ok={t.volume_absorption} label="Vol Absorption" />
@@ -354,9 +444,15 @@ function FragmentRow({
                     <div className="mb-1 text-[11px] font-medium text-[#8E8E93]">Executions</div>
                     {t.executions.map((ex) => (
                       <div key={ex.id} className="text-[11px] text-[#D4D4D8]">
-                        {formatDateEu(ex.execution_date)}: {ex.execution_type} @ ${ex.price} ({ex.shares.toFixed(1)} sh){' '}
+                        {formatDateEu(ex.execution_date)}: {ex.execution_type} @ {formatPrice(ex.price, tradeCur)} ({ex.shares.toFixed(1)} sh){' '}
                         {ex.realized_pnl_usd !== 0 && (
-                          <span className="text-[#30D158]">{formatUsd(ex.realized_pnl_usd, true)}</span>
+                          <span
+                            className={`${
+                              ex.realized_pnl_usd >= 0 ? 'text-[#30D158]' : 'text-[#FF453A]'
+                            } ${getBlurClass(blurPnl, 'sm')}`}
+                          >
+                            {formatMoney(ex.realized_pnl_usd, tradeCur, true)}
+                          </span>
                         )}
                       </div>
                     ))}

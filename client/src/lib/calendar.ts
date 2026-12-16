@@ -1,4 +1,4 @@
-import { calcDaysHeld, calcUnrealizedPnl } from './strategy';
+import { calcDaysHeld, calcUnrealizedPnl, toBaseAmount } from './strategy.ts';
 import type { EntryLineType, Trade, TradeExecution } from '../types/trading';
 
 export type CalendarColorMode = 'outcome' | 'sector' | 'entry_line';
@@ -209,10 +209,11 @@ export function getEffectiveTradeSpan(
 }
 
 function getActiveDeployedUsd(trade: Trade): number {
-  if (trade.status === 'PARTIAL' && trade.remaining_shares > 0 && trade.entry_price > 0) {
-    return trade.remaining_shares * trade.entry_price;
-  }
-  return Number(trade.position_size_usd) || 0;
+  const nativeDeployed =
+    trade.status === 'PARTIAL' && trade.remaining_shares > 0 && trade.entry_price > 0
+      ? trade.remaining_shares * trade.entry_price
+      : Number(trade.position_size_usd) || 0;
+  return toBaseAmount(nativeDeployed, trade.fx_rate_to_base);
 }
 
 function getTradePerformance(trade: Trade): { pnlUsd: number; returnPct: number; daysHeld: number } {
@@ -224,9 +225,13 @@ function getTradePerformance(trade: Trade): { pnlUsd: number; returnPct: number;
     };
   }
   const unreal = calcUnrealizedPnl(trade);
+  const projectedPct =
+    trade.status === 'PARTIAL' && trade.position_size_usd > 0
+      ? Number(((unreal.totalProjectedUsd / trade.position_size_usd) * 100).toFixed(2))
+      : unreal.pct;
   return {
     pnlUsd: unreal.totalProjectedUsd,
-    returnPct: unreal.pct,
+    returnPct: projectedPct,
     daysHeld: calcDaysHeld(trade.entry_date),
   };
 }
@@ -274,7 +279,12 @@ export function getTradePillTheme(
 
   if (colorMode === 'outcome') {
     if (trade.status === 'CLOSED') {
-      accentHex = trade.realized_pnl_usd > 0 ? '#30D158' : '#FF453A';
+      accentHex =
+        trade.realized_pnl_usd > 0
+          ? '#30D158'
+          : trade.realized_pnl_usd < 0
+          ? '#FF453A'
+          : '#8E8E93';
     } else {
       const hasWarning =
         trade.ema10_under_2days ||
@@ -296,7 +306,12 @@ export function getTradePillTheme(
     bgStyle: hexToRgba(accentHex, 0.13),
     borderStyle: hexToRgba(accentHex, 0.34),
     textClass: 'text-[#F5F5F7]',
-    pnlClass: perf.returnPct >= 0 ? 'text-[#30D158]' : 'text-[#FF453A]',
+    pnlClass:
+      perf.pnlUsd > 0
+        ? 'text-[#30D158]'
+        : perf.pnlUsd < 0
+        ? 'text-[#FF453A]'
+        : 'text-[#A1A1AA]',
   };
 }
 
@@ -308,9 +323,10 @@ export function buildCalendarMonth(
     includeWeekends: boolean;
     todayIso: string;
     swingTargetUsd: number;
+    includeDemo?: boolean;
   }
 ): CalendarMonthData {
-  const { includeWeekends, todayIso, swingTargetUsd } = options;
+  const { includeWeekends, todayIso, swingTargetUsd, includeDemo = false } = options;
   const monthKey = `${year}-${String(monthIndex0 + 1).padStart(2, '0')}`;
   const firstDayMs = Date.UTC(year, monthIndex0, 1);
   const lastDayMs = Date.UTC(year, monthIndex0 + 1, 0);
@@ -439,8 +455,8 @@ export function buildCalendarMonth(
         }
       }
 
-      const startsInWeek = item.span.startIso >= visStartIso;
-      const endsInWeek = item.span.endIso <= visEndIso;
+      const startsInWeek = item.span.startIso >= weekStartIso;
+      const endsInWeek = item.span.endIso <= weekEndIso;
       const perf = getTradePerformance(item.trade);
 
       segments.push({
@@ -461,21 +477,21 @@ export function buildCalendarMonth(
 
     prevWeekLanes = currentWeekLanes;
 
-    // Weekly summary across all 7 days of the week (excluding demo trades from financial pool stats)
-    const realClosedInWeek = trades.filter((t) => {
-      if (t.is_demo || t.status !== 'CLOSED' || !t.exit_date) return false;
+    // Weekly summary across all 7 days of the week
+    const closedInWeek = trades.filter((t) => {
+      if ((!includeDemo && t.is_demo) || t.status !== 'CLOSED' || !t.exit_date) return false;
       const exIso = t.exit_date.slice(0, 10);
       return exIso >= weekStartIso && exIso <= weekEndIso;
     });
     const closedPnlUsd = Number(
-      realClosedInWeek.reduce((s, t) => s + t.realized_pnl_usd, 0).toFixed(2)
+      closedInWeek.reduce((s, t) => s + toBaseAmount(t.realized_pnl_usd, t.fx_rate_to_base), 0).toFixed(2)
     );
 
     let peakConcurrent = 0;
     let peakDeployedUsd = 0;
     for (const day of allDays) {
       const activeToday = tradeSpans.filter(
-        ({ trade, span }) => !trade.is_demo && span.startIso <= day.iso && span.endIso >= day.iso
+        ({ trade, span }) => (includeDemo || !trade.is_demo) && span.startIso <= day.iso && span.endIso >= day.iso
       );
       if (activeToday.length > peakConcurrent) {
         peakConcurrent = activeToday.length;
@@ -497,7 +513,7 @@ export function buildCalendarMonth(
       laneCount: laneOccupancy.length,
       summary: {
         closedPnlUsd,
-        closedCount: realClosedInWeek.length,
+        closedCount: closedInWeek.length,
         peakConcurrent,
         peakDeployedUsd,
         peakPoolPct,
@@ -505,34 +521,34 @@ export function buildCalendarMonth(
     });
   }
 
-  // Monthly summary strictly for the target YYYY-MM month (real trades for financial KPIs)
+  // Monthly summary strictly for the target YYYY-MM month
   const monthStartIso = formatUtcMsToIso(firstDayMs);
   const monthEndIso = formatUtcMsToIso(lastDayMs);
 
-  const realClosedInMonth = trades.filter((t) => {
-    if (t.is_demo || t.status !== 'CLOSED' || !t.exit_date) return false;
+  const closedInMonth = trades.filter((t) => {
+    if ((!includeDemo && t.is_demo) || t.status !== 'CLOSED' || !t.exit_date) return false;
     const exIso = t.exit_date.slice(0, 10);
     return exIso >= monthStartIso && exIso <= monthEndIso;
   });
 
   const realizedPnlUsd = Number(
-    realClosedInMonth.reduce((s, t) => s + t.realized_pnl_usd, 0).toFixed(2)
+    closedInMonth.reduce((s, t) => s + toBaseAmount(t.realized_pnl_usd, t.fx_rate_to_base), 0).toFixed(2)
   );
-  const winCount = realClosedInMonth.filter((t) => t.realized_pnl_usd > 0).length;
+  const winCount = closedInMonth.filter((t) => t.realized_pnl_usd > 0).length;
   const winRatePct =
-    realClosedInMonth.length > 0 ? Math.round((winCount / realClosedInMonth.length) * 100) : 0;
+    closedInMonth.length > 0 ? Math.round((winCount / closedInMonth.length) * 100) : 0;
 
   const openedCount = trades.filter((t) => {
-    if (t.is_demo) return false;
+    if (!includeDemo && t.is_demo) return false;
     const enIso = (t.entry_date || '').slice(0, 10);
     return enIso >= monthStartIso && enIso <= monthEndIso;
   }).length;
 
   const avgDaysHeld =
-    realClosedInMonth.length > 0
+    closedInMonth.length > 0
       ? Math.round(
-          realClosedInMonth.reduce((s, t) => s + calcDaysHeld(t.entry_date, t.exit_date), 0) /
-            realClosedInMonth.length
+          closedInMonth.reduce((s, t) => s + calcDaysHeld(t.entry_date, t.exit_date), 0) /
+            closedInMonth.length
         )
       : 0;
 
@@ -541,7 +557,7 @@ export function buildCalendarMonth(
   for (let ms = firstDayMs; ms <= lastDayMs; ms += MS_PER_DAY) {
     const iso = formatUtcMsToIso(ms);
     const activeToday = tradeSpans.filter(
-      ({ trade, span }) => !trade.is_demo && span.startIso <= iso && span.endIso >= iso
+      ({ trade, span }) => (includeDemo || !trade.is_demo) && span.startIso <= iso && span.endIso >= iso
     );
     if (activeToday.length > peakConcurrentInMonth) {
       peakConcurrentInMonth = activeToday.length;
@@ -558,7 +574,7 @@ export function buildCalendarMonth(
   const peakPoolPctInMonth =
     swingTargetUsd > 0 ? Math.round((peakDeployedUsdInMonth / swingTargetUsd) * 100) : 0;
 
-  const closedTradesSorted = [...realClosedInMonth].sort((a, b) => {
+  const closedTradesSorted = [...closedInMonth].sort((a, b) => {
     const aExit = (a.exit_date || '').slice(0, 10);
     const bExit = (b.exit_date || '').slice(0, 10);
     if (bExit !== aExit) return bExit.localeCompare(aExit);
@@ -566,52 +582,54 @@ export function buildCalendarMonth(
   });
 
   const netR = Number(
-    realClosedInMonth.reduce((s, t) => s + (Number(t.r_multiple) || 0), 0).toFixed(2)
+    closedInMonth.reduce((s, t) => s + (Number(t.r_multiple) || 0), 0).toFixed(2)
   );
   const avgR =
-    realClosedInMonth.length > 0
-      ? Number((netR / realClosedInMonth.length).toFixed(2))
+    closedInMonth.length > 0
+      ? Number((netR / closedInMonth.length).toFixed(2))
       : 0;
 
   let bestTrade: Trade | null = null;
   let worstTrade: Trade | null = null;
-  if (realClosedInMonth.length >= 1) {
-    const byPnlDesc = [...realClosedInMonth].sort(
-      (a, b) => b.realized_pnl_usd - a.realized_pnl_usd || b.id - a.id
+  if (closedInMonth.length >= 1) {
+    const byPnlDesc = [...closedInMonth].sort(
+      (a, b) =>
+        toBaseAmount(b.realized_pnl_usd, b.fx_rate_to_base) -
+          toBaseAmount(a.realized_pnl_usd, a.fx_rate_to_base) || b.id - a.id
     );
     bestTrade = byPnlDesc[0];
-    if (realClosedInMonth.length >= 2) {
+    if (closedInMonth.length >= 2) {
       worstTrade = byPnlDesc[byPnlDesc.length - 1];
     }
   }
 
-  const realOverlappingInMonth = tradeSpans
+  const overlappingInMonth = tradeSpans
     .filter(
       ({ trade, span }) =>
-        !trade.is_demo && span.startIso <= monthEndIso && span.endIso >= monthStartIso
+        (includeDemo || !trade.is_demo) && span.startIso <= monthEndIso && span.endIso >= monthStartIso
     )
     .map(({ trade }) => trade);
 
-  const activeTradesInMonth = realOverlappingInMonth
+  const activeTradesInMonth = overlappingInMonth
     .filter((t) => t.status !== 'CLOSED')
     .sort((a, b) => (b.entry_date || '').localeCompare(a.entry_date || '') || b.id - a.id);
 
   const activeUnrealizedPnlUsd = Number(
     activeTradesInMonth
-      .reduce((sum, t) => sum + calcUnrealizedPnl(t).totalProjectedUsd, 0)
+      .reduce((sum, t) => sum + toBaseAmount(calcUnrealizedPnl(t).totalProjectedUsd, t.fx_rate_to_base), 0)
       .toFixed(2)
   );
 
   // Strategy discipline & patience metrics
-  const realOpenedInMonth = trades.filter((t) => {
-    if (t.is_demo) return false;
+  const openedInMonth = trades.filter((t) => {
+    if (!includeDemo && t.is_demo) return false;
     const enIso = (t.entry_date || '').slice(0, 10);
     return enIso >= monthStartIso && enIso <= monthEndIso;
   });
 
   let adherencePct: number | null = null;
-  if (realOpenedInMonth.length > 0) {
-    const totalScore = realOpenedInMonth.reduce((sum, t) => {
+  if (openedInMonth.length > 0) {
+    const totalScore = openedInMonth.reduce((sum, t) => {
       let passed = 0;
       if (t.bounce_5pct_confirmed) passed += 1;
       if (t.below_vrvp_poc) passed += 1;
@@ -620,14 +638,14 @@ export function buildCalendarMonth(
       if (t.market_structure === 'BULLISH_ACCUM') passed += 1;
       return sum + (passed / 5) * 100;
     }, 0);
-    adherencePct = Math.round(totalScore / realOpenedInMonth.length);
+    adherencePct = Math.round(totalScore / openedInMonth.length);
   }
 
-  const holdableCount = realOverlappingInMonth.filter((t) => t.dd_score >= 6).length;
-  const momentumCount = realOverlappingInMonth.filter((t) => t.dd_score < 6).length;
+  const holdableCount = overlappingInMonth.filter((t) => t.dd_score >= 6).length;
+  const momentumCount = overlappingInMonth.filter((t) => t.dd_score < 6).length;
 
   const exitReasonCounts = new Map<string, number>();
-  for (const t of realClosedInMonth) {
+  for (const t of closedInMonth) {
     const r = (t.exit_reason || '').trim();
     if (!r) continue;
     exitReasonCounts.set(r, (exitReasonCounts.get(r) ?? 0) + 1);
@@ -639,16 +657,16 @@ export function buildCalendarMonth(
     }
   }
 
-  const soldEarlyCount = realClosedInMonth.filter((t) => t.sold_too_early).length;
-  const reversedAfterCount = realClosedInMonth.filter((t) => t.reversed_after_exit).length;
+  const soldEarlyCount = closedInMonth.filter((t) => t.sold_too_early).length;
+  const reversedAfterCount = closedInMonth.filter((t) => t.reversed_after_exit).length;
 
-  // Sector breakdown across real trades overlapping this month
+  // Sector breakdown across trades overlapping this month
   const sectorCounts = new Map<string, number>();
-  for (const t of realOverlappingInMonth) {
+  for (const t of overlappingInMonth) {
     const sec = (t.sector || 'Unassigned').trim() || 'Unassigned';
     sectorCounts.set(sec, (sectorCounts.get(sec) ?? 0) + 1);
   }
-  const sectorTotal = Math.max(1, realOverlappingInMonth.length);
+  const sectorTotal = Math.max(1, overlappingInMonth.length);
   const sectorBreakdown: MonthSectorItem[] = Array.from(sectorCounts.entries())
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
     .map(([sector, count]) => ({
@@ -671,7 +689,7 @@ export function buildCalendarMonth(
       realizedPnlUsd,
       netR,
       avgR,
-      closedCount: realClosedInMonth.length,
+      closedCount: closedInMonth.length,
       winCount,
       winRatePct,
       openedCount,
@@ -702,10 +720,12 @@ export function buildRecentMonthsPnl(
   endYear: number,
   endMonthIndex0: number,
   trades: Trade[],
-  count = 6
+  count = 6,
+  options: { includeDemo?: boolean } = {}
 ): RecentMonthPnl[] {
-  const realClosed = trades.filter(
-    (t) => !t.is_demo && t.status === 'CLOSED' && Boolean(t.exit_date)
+  const includeDemo = Boolean(options.includeDemo);
+  const eligibleClosed = trades.filter(
+    (t) => (includeDemo || !t.is_demo) && t.status === 'CLOSED' && Boolean(t.exit_date)
   );
   const results: RecentMonthPnl[] = [];
 
@@ -717,9 +737,9 @@ export function buildRecentMonthsPnl(
     const fullLabel = getMonthLabel(y, m0);
     const shortLabel = fullLabel.slice(0, 3);
 
-    const closedInM = realClosed.filter((t) => (t.exit_date || '').slice(0, 7) === monthKey);
+    const closedInM = eligibleClosed.filter((t) => (t.exit_date || '').slice(0, 7) === monthKey);
     const realizedPnlUsd = Number(
-      closedInM.reduce((s, t) => s + t.realized_pnl_usd, 0).toFixed(2)
+      closedInM.reduce((s, t) => s + toBaseAmount(t.realized_pnl_usd, t.fx_rate_to_base), 0).toFixed(2)
     );
 
     results.push({
@@ -838,7 +858,7 @@ export function parseMonthQuery(query: string, fallbackYear: number): ParsedMont
   }
 
   // 4. Tokenized month name + optional 2- or 4-digit year in either order
-  const parts = trimmed.split(/[\s,.-/]+/).filter(Boolean);
+  const parts = trimmed.split(/[\s,.\-/]+/).filter(Boolean);
   if (parts.length === 1) {
     const mIdx = matchMonthName(parts[0]);
     if (mIdx !== null) {
@@ -885,7 +905,12 @@ export interface MonthActivityMap {
   latest: MonthJumpTarget | null;
 }
 
-export function buildMonthActivityMap(trades: Trade[], todayIso: string): MonthActivityMap {
+export function buildMonthActivityMap(
+  trades: Trade[],
+  todayIso: string,
+  options: { includeDemo?: boolean } = {}
+): MonthActivityMap {
+  const includeDemo = Boolean(options.includeDemo);
   const byMonth = new Map<string, MonthActivityEntry>();
   const yearsSet = new Set<number>();
   let earliestIso = '';
@@ -901,6 +926,7 @@ export function buildMonthActivityMap(trades: Trade[], todayIso: string): MonthA
   };
 
   for (const t of trades) {
+    if (!includeDemo && t.is_demo) continue;
     const span = getEffectiveTradeSpan(t, todayIso);
     if (!earliestIso || span.startIso < earliestIso) earliestIso = span.startIso;
     const endCandidate = (t.exit_date || t.entry_date || span.endIso).slice(0, 10);
@@ -937,7 +963,9 @@ export function buildMonthActivityMap(trades: Trade[], todayIso: string): MonthA
       const entry = ensureEntry(exKey);
       entry.hasTrades = true;
       entry.closedCount += 1;
-      entry.realizedPnlUsd = Number((entry.realizedPnlUsd + t.realized_pnl_usd).toFixed(2));
+      entry.realizedPnlUsd = Number(
+        (entry.realizedPnlUsd + toBaseAmount(t.realized_pnl_usd, t.fx_rate_to_base)).toFixed(2)
+      );
     }
   }
 

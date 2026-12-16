@@ -10,16 +10,37 @@ export type ExitReason =
   | 'Reversal Warning Sign'
   | 'TP Safe 50%'
   | 'TP Max Hit'
+  | 'Stop Loss'
   | '-5% Stop Loss'
   | 'Manual/Sentiment';
+
+export const SUPPORTED_CURRENCIES = [
+  'CHF',
+  'USD',
+  'EUR',
+  'GBP',
+  'CAD',
+  'AUD',
+  'JPY',
+  'HKD',
+  'SEK',
+  'NOK',
+  'DKK',
+  'SGD',
+] as const;
 
 export interface PortfolioConfig {
   id: number;
   total_capital: number;
+  base_currency?: string;
   swing_target_pct: number;
   etf_target_pct: number;
   cash_target_pct: number;
   base_max_pos_pct: number;
+  swing_risk_per_trade_pct: number;
+  target_simultaneous_stocks: number;
+  benchmark_ticker?: string;
+  max_open_risk_pct?: number;
   onboarding_completed?: boolean;
   updated_at: string;
 }
@@ -28,9 +49,12 @@ export interface EtfHolding {
   id: number;
   ticker: string;
   name: string;
+  currency?: string;
+  fx_rate_to_base?: number;
   shares: number;
   avg_cost: number;
   value_usd: number;
+  value_base?: number;
   notes: string;
   updated_at: string;
 }
@@ -51,14 +75,19 @@ export interface CorrelationConflict {
 }
 
 export interface PortfolioMetrics {
+  baseCurrency?: string;
   totalCapital: number;
   swingTargetPct: number;
   etfTargetPct: number;
   cashTargetPct: number;
   baseMaxPosPct: number;
+  swingRiskPerTradePct: number;
+  targetSimultaneousStocks: number;
   swingTargetUsd: number;
   swingDeployedUsd: number;
+  swingMarketValueUsd?: number;
   swingAvailableUsd: number;
+  swingPoolUsedPct?: number;
   swingActualPct: number;
   etfTargetUsd: number;
   etfActualUsd: number;
@@ -67,6 +96,13 @@ export interface PortfolioMetrics {
   cashActualUsd: number;
   cashActualPct: number;
   activeCount: number;
+  benchmarkTicker?: string;
+  weightedSwingBeta?: number;
+  totalPortfolioBeta?: number;
+  totalOpenRiskUsd?: number;
+  totalOpenRiskPct?: number;
+  maxOpenRiskPct?: number;
+  openRiskExceeded?: boolean;
   oversizedPositions: OversizedPosition[];
   correlationConflicts: CorrelationConflict[];
 }
@@ -87,6 +123,7 @@ export interface TradeExecution {
   pct_of_position: number | null;
   ema_level: string | null;
   realized_pnl_usd: number;
+  fees_usd?: number;
   notes: string;
   created_at: string;
 }
@@ -95,14 +132,19 @@ export interface Trade {
   id: number;
   ticker: string;
   company_name: string;
+  currency: string;
+  fx_rate_to_base: number;
   sector: string;
   correlation_group: string;
   status: TradeStatus;
   timeframe: Timeframe;
   entry_date: string;
   entry_price: number;
+  planned_entry_price?: number | null;
   current_price: number;
   position_size_usd: number;
+  fees_usd?: number;
+  fees_estimated?: boolean;
   shares: number;
   remaining_shares: number;
   market_cap_m: number;
@@ -187,6 +229,7 @@ export interface IbkrConfigStatus {
 export interface IbkrSyncResult {
   dryRun: boolean;
   accountMasked: string;
+  baseCurrency?: string;
   fromDate: string;
   toDate: string;
   navUsd: number;
@@ -195,14 +238,19 @@ export interface IbkrSyncResult {
   etfsUpdated: Array<{
     ticker: string;
     name: string;
+    currency?: string;
+    fxRateToBase?: number;
     shares: number;
     avgCost: number;
     valueUsd: number;
+    valueBase?: number;
     action: 'update' | 'create';
   }>;
   openSwings: Array<{
     ticker: string;
     companyName: string;
+    currency?: string;
+    fxRateToBase?: number;
     action: 'update' | 'create';
     entryDate: string;
     shares: number;
@@ -213,6 +261,8 @@ export interface IbkrSyncResult {
   closedSwings: Array<{
     ticker: string;
     companyName: string;
+    currency?: string;
+    fxRateToBase?: number;
     action: 'close_existing' | 'import_closed';
     entryDate: string;
     exitDate: string;
@@ -225,12 +275,28 @@ export interface IbkrSyncResult {
   skippedCount: number;
 }
 
+export interface FxRateResponse {
+  from: string;
+  to: string;
+  rate: number;
+  fetchedAt: string;
+}
+
+export interface MarketSearchResult {
+  symbol: string;
+  name: string;
+  exchange: string;
+  type: string;
+}
+
 export interface MarketSnapshot {
   ticker: string;
   companyName: string;
   sector: string;
   currentPrice: number;
   currency: string;
+  baseCurrency?: string;
+  fxRateToBase?: number | null;
   exchange: string;
   marketCapM: number | null;
   beta1y: number | null;
@@ -274,10 +340,10 @@ export type TradeFormData = Omit<
 >;
 
 export const ENTRY_LINE_LABELS: Record<EntryLineType, { label: string; short: string; color: string }> = {
-  HTF_MIN: { label: 'HTF Yellow Min Line (L1-L2-L3)', short: 'HTF Yellow Min', color: '#A1A1AA' },
-  HTF_LTF_CONFLUENCE: { label: 'HTF + LTF Green Confluence', short: 'HTF + LTF Green', color: '#30D158' },
-  SAFE_LINE: { label: 'Red Dashed Safe Line (Riskier Buy)', short: 'Red Safe Line', color: '#FF453A' },
-  LTF_ONLY: { label: 'LTF Green Line Only (Quick Play)', short: 'LTF Only', color: '#64D2FF' },
+  HTF_MIN: { label: 'HTF Min Line (L1-L2-L3)', short: 'HTF Min Line', color: '#A1A1AA' },
+  HTF_LTF_CONFLUENCE: { label: 'HTF + LTF Confluence', short: 'HTF + LTF', color: '#30D158' },
+  SAFE_LINE: { label: 'Safe Line (Riskier Buy)', short: 'Safe Line', color: '#FF453A' },
+  LTF_ONLY: { label: 'LTF Line Only (Quick Play)', short: 'LTF Only', color: '#64D2FF' },
 };
 
 export const EXIT_REASONS: ExitReason[] = [
@@ -287,7 +353,7 @@ export const EXIT_REASONS: ExitReason[] = [
   '50 EMA Rule',
   'TP Safe 50%',
   'TP Max Hit',
-  '-5% Stop Loss',
+  'Stop Loss',
   'Manual/Sentiment',
 ];
 
@@ -295,4 +361,91 @@ export interface MonthlyNote {
   month_key: string;
   content: string;
   updated_at: string;
+}
+
+export interface BackupLimits {
+  format: string;
+  version: number;
+  maxBackupBytes: number;
+  maxImageBytes: number;
+  maxSnapshotLineBytes: number;
+  maxImageLineBytes: number;
+  maxLegacyJsonBytes: number;
+}
+
+export interface BenchmarkHistoryResponse {
+  ticker: string;
+  points: Array<{ date: string; close: number }>;
+  cached: boolean;
+  fetchedAt: string;
+  warning?: string | null;
+}
+
+export type CsvBrokerHint = 'auto' | 'ibkr' | 'traderepublic' | 'wtj' | 'generic';
+
+export interface CsvImportCandidateTrade {
+  tempId: string;
+  ticker: string;
+  companyName: string;
+  isin?: string;
+  status: 'OPEN' | 'PARTIAL' | 'CLOSED';
+  entryDate: string;
+  exitDate: string | null;
+  entryPrice: number;
+  exitPrice: number | null;
+  currentPrice: number;
+  shares: number;
+  remainingShares: number;
+  positionSizeUsd: number;
+  feesUsd: number;
+  currency: string;
+  fxRateToBase: number;
+  realizedPnlUsd: number;
+  realizedPnlPct: number;
+  stopLossPrice: number;
+  sector: string;
+  exitReason: string;
+  lessonsLearned: string;
+  ddNotes: string;
+  externalIds: string[];
+  partialExits: Array<{
+    executionDate: string;
+    price: number;
+    shares: number;
+    pctOfPosition: number | null;
+    realizedPnlUsd: number;
+    feesUsd: number;
+  }>;
+  isIbkr: boolean;
+  isDuplicate: boolean;
+  duplicateReason: string | null;
+  warnings: string[];
+}
+
+export interface CsvImportPreviewResponse {
+  detectedBroker: string;
+  detectedBrokerLabel: string;
+  baseCurrency: string;
+  delimiter: string;
+  headers: string[];
+  sampleRows: Array<Record<string, string>>;
+  suggestedColumnMap: Record<string, string>;
+  trades: CsvImportCandidateTrade[];
+  stats: {
+    rawRows: number;
+    parsedFills: number;
+    skippedNonTradeRows: number;
+    unmatchedSellRows: number;
+    duplicateCount: number;
+    readyCount: number;
+  };
+  warnings: string[];
+}
+
+export interface CsvImportCommitResponse {
+  importedCount: number;
+  openCount: number;
+  partialCount: number;
+  closedCount: number;
+  skippedCount: number;
 }

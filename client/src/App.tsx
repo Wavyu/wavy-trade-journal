@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from './lib/api';
+import { useTabCarousel } from './lib/useTabCarousel';
 import type { DesktopUpdateState } from './types/desktop';
 import type { IbkrConfigStatus, PortfolioSummary, Trade } from './types/trading';
 import { PortfolioBar, PortfolioOverviewStrip, type AppTab } from './components/PortfolioBar';
 import { EtfManagerModal } from './components/EtfManagerModal';
+import { SettingsModal } from './components/SettingsModal';
 import { OnboardingModal } from './components/OnboardingModal';
 import { NewTradeModal } from './components/NewTradeModal';
 import { ActiveTradesView } from './components/ActiveTradesView';
@@ -12,10 +14,14 @@ import { TradeJournalView } from './components/TradeJournalView';
 import { AnalyticsView } from './components/AnalyticsView';
 import { BuybackModal, CloseTradeModal, PartialExitModal } from './components/PartialAndExitModals';
 import { ChartLightbox } from './components/ChartDropzone';
+import { CsvImportModal } from './components/CsvImportModal';
 import { LuxuryBackdrop } from './components/LuxuryBackdrop';
+
+const APP_TABS: AppTab[] = ['active', 'calendar', 'journal', 'analytics'];
 
 export function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('active');
+  const [showExamples, setShowExamples] = useState(false);
   const [portfolio, setPortfolio] = useState<PortfolioSummary | null>(null);
   const [trades, setTrades] = useState<Trade[]>([]);
   const [ibkrConfig, setIbkrConfig] = useState<IbkrConfigStatus | null>(null);
@@ -25,6 +31,8 @@ export function App() {
 
   // Modals
   const [showPortfolioModal, setShowPortfolioModal] = useState(false);
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [showCsvImportModal, setShowCsvImportModal] = useState(false);
   const [showTradeModal, setShowTradeModal] = useState(false);
   const [editingTrade, setEditingTrade] = useState<Trade | null>(null);
   const [prefillEntryDate, setPrefillEntryDate] = useState<string | null>(null);
@@ -84,6 +92,31 @@ export function App() {
     portfolio?.config.onboarding_completed === false &&
     trades.length === 0;
 
+  const isOverlayOpen =
+    showTradeModal ||
+    showPortfolioModal ||
+    showSettingsModal ||
+    showCsvImportModal ||
+    showOnboarding ||
+    Boolean(partialTrade || buybackTrade || closingTrade || lightboxSrc);
+
+  const {
+    carouselRef: tabCarouselRef,
+    activeIndex: activeTabIndex,
+    previewIndex: previewTabIndex,
+    displayedTab,
+    isDragging: isDraggingTabs,
+    slideDirection: tabSlideDirection,
+    clearSlideDirection: clearTabSlideDirection,
+    navigateToTab,
+    carouselHandlers: tabCarouselHandlers,
+  } = useTabCarousel({
+    tabs: APP_TABS,
+    activeTab,
+    onChangeTab: setActiveTab,
+    disabled: loading || isOverlayOpen,
+  });
+
   const activeTrades = useMemo(
     () => trades.filter((t) => (t.status === 'OPEN' || t.status === 'PARTIAL') && !t.is_demo),
     [trades]
@@ -94,112 +127,218 @@ export function App() {
       <LuxuryBackdrop />
       <PortfolioBar
         portfolio={portfolio}
-        activeTab={activeTab}
-        onTabChange={setActiveTab}
+        activeTab={displayedTab}
+        onTabChange={navigateToTab}
         onNewTrade={() => {
           setEditingTrade(null);
           setPrefillEntryDate(null);
           setShowTradeModal(true);
         }}
         onOpenPortfolioModal={() => setShowPortfolioModal(true)}
+        onOpenSettingsModal={() => setShowSettingsModal(true)}
         updateState={updateState}
         onInstallUpdate={() => {
           void window.apexDesktop?.installUpdate();
         }}
       />
 
-      <main className="mx-auto max-w-[1360px] space-y-6 px-4 py-6 sm:px-6">
-        <PortfolioOverviewStrip
-          portfolio={portfolio}
-          ibkrConfigured={Boolean(ibkrConfig?.configured)}
-          syncingIbkr={syncingIbkr}
-          onQuickIbkrSync={handleQuickIbkrSync}
-        />
+      <main className="py-6">
+        <div className="mx-auto max-w-[1360px] space-y-6 px-4 sm:px-6">
+          {portfolio ? (
+            <PortfolioOverviewStrip
+              portfolio={portfolio}
+              ibkrConfigured={Boolean(ibkrConfig?.configured)}
+              syncingIbkr={syncingIbkr}
+              onQuickIbkrSync={handleQuickIbkrSync}
+            />
+          ) : loading ? (
+            <div className="glass-panel grid grid-cols-1 divide-y divide-white/[0.08] rounded-xl lg:grid-cols-4 lg:divide-x lg:divide-y-0">
+              {[0, 1, 2, 3].map((idx) => (
+                <div key={idx} className="space-y-2 px-5 py-4">
+                  <div className="h-3 w-24 animate-pulse rounded bg-white/[0.06]" />
+                  <div className="h-6 w-32 animate-pulse rounded bg-white/[0.08]" />
+                  <div className="h-3 w-28 animate-pulse rounded bg-white/[0.05]" />
+                </div>
+              ))}
+            </div>
+          ) : null}
 
-        {error && (
-          <div className="glass-panel rounded-xl border-[#FF453A]/40 bg-[#FF453A]/[0.08] px-4 py-3 text-xs text-[#FF6961]">
-            {error} — Ensure the backend server is running (<code className="text-white">npm.cmd run dev</code>).
-          </div>
-        )}
+          {error && (
+            <div className="glass-panel flex flex-wrap items-center justify-between gap-2 rounded-xl border-[#FF453A]/40 bg-[#FF453A]/[0.08] px-4 py-3 text-xs text-[#FF6961]">
+              <span>
+                {error}
+                {/failed to fetch|connect|network|api/i.test(error) && !window.apexDesktop?.isDesktop && (
+                  <>
+                    {' '}
+                    — Ensure the backend server is running (<code className="text-white">npm.cmd run dev</code>).
+                  </>
+                )}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void loadAll()}
+                  className="rounded-md border border-[#FF453A]/40 bg-[#FF453A]/15 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#FF453A]/25"
+                >
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setError(null)}
+                  className="rounded-md px-2 py-1 text-[11px] text-[#FF6961] hover:bg-white/10 hover:text-white"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
 
         {loading ? (
-          <div className="glass-panel rounded-xl p-12 text-center text-xs text-[#8E8E93]">
-            Loading local SQLite trading journal...
+          <div className="mx-auto mt-6 max-w-[1360px] px-4 sm:px-6">
+            <div className="glass-panel rounded-xl p-12 text-center text-xs text-[#8E8E93]">
+              Loading local SQLite trading journal...
+            </div>
           </div>
         ) : (
-          <>
-            {activeTab === 'active' && (
-              <ActiveTradesView
-                trades={trades}
-                onRefresh={loadAll}
-                onNewTrade={() => {
-                  setEditingTrade(null);
-                  setPrefillEntryDate(null);
-                  setShowTradeModal(true);
-                }}
-                onEditTrade={(t) => {
-                  setEditingTrade(t);
-                  setPrefillEntryDate(null);
-                  setShowTradeModal(true);
-                }}
-                onPartialExit={(t) => setPartialTrade(t)}
-                onBuyback={(t) => setBuybackTrade(t)}
-                onCloseTrade={(t) => setClosingTrade(t)}
-                onPreviewChart={(src) => setLightboxSrc(src)}
-              />
-            )}
+          <div
+            ref={tabCarouselRef}
+            {...tabCarouselHandlers}
+            className={`app-tab-snap-scroller mt-6 flex items-start ${
+              isDraggingTabs ? 'cursor-grabbing select-none' : ''
+            } ${isOverlayOpen ? 'overflow-x-hidden' : ''}`}
+          >
+            {APP_TABS.map((tab, idx) => {
+              const isCurr = idx === activeTabIndex;
+              const isNear =
+                Math.abs(idx - activeTabIndex) <= 1 ||
+                Math.abs(idx - previewTabIndex) <= 1;
 
-            {activeTab === 'calendar' && (
-              <CalendarView
-                trades={trades}
-                portfolio={portfolio}
-                disableHotkeys={
-                  showTradeModal ||
-                  showPortfolioModal ||
-                  Boolean(partialTrade || buybackTrade || closingTrade || lightboxSrc)
-                }
-                onNewTradeOnDate={(iso) => {
-                  setEditingTrade(null);
-                  setPrefillEntryDate(iso);
-                  setShowTradeModal(true);
-                }}
-                onEditTrade={(t) => {
-                  setEditingTrade(t);
-                  setPrefillEntryDate(null);
-                  setShowTradeModal(true);
-                }}
-                onPartialExit={(t) => setPartialTrade(t)}
-                onBuyback={(t) => setBuybackTrade(t)}
-                onCloseTrade={(t) => setClosingTrade(t)}
-                onPreviewChart={(src) => setLightboxSrc(src)}
-              />
-            )}
-
-            {activeTab === 'journal' && (
-              <TradeJournalView
-                trades={trades}
-                onRefresh={loadAll}
-                onEditTrade={(t) => {
-                  setEditingTrade(t);
-                  setPrefillEntryDate(null);
-                  setShowTradeModal(true);
-                }}
-                onPreviewChart={(src) => setLightboxSrc(src)}
-              />
-            )}
-
-            {activeTab === 'analytics' && <AnalyticsView trades={trades} portfolio={portfolio} />}
-          </>
+              return (
+                <div
+                  key={tab}
+                  className={`app-tab-snap-panel ${
+                    !isCurr ? 'max-h-[calc(100vh-14rem)] overflow-hidden' : ''
+                  } ${
+                    isCurr && tabSlideDirection === 'next'
+                      ? 'tab-slide-next'
+                      : isCurr && tabSlideDirection === 'prev'
+                      ? 'tab-slide-prev'
+                      : ''
+                  }`}
+                  onAnimationEnd={() => {
+                    if (isCurr) clearTabSlideDirection();
+                  }}
+                >
+                  <div className="mx-auto max-w-[1360px] px-4 sm:px-6">
+                    {!isNear ? (
+                      <div className="h-40" aria-hidden="true" />
+                    ) : tab === 'active' ? (
+                      <ActiveTradesView
+                        trades={trades}
+                        portfolio={portfolio}
+                        showExamples={showExamples}
+                        onToggleExamples={() => setShowExamples((v) => !v)}
+                        onRefresh={loadAll}
+                        onNewTrade={() => {
+                          setEditingTrade(null);
+                          setPrefillEntryDate(null);
+                          setShowTradeModal(true);
+                        }}
+                        onEditTrade={(t) => {
+                          setEditingTrade(t);
+                          setPrefillEntryDate(null);
+                          setShowTradeModal(true);
+                        }}
+                        onPartialExit={(t) => setPartialTrade(t)}
+                        onBuyback={(t) => setBuybackTrade(t)}
+                        onCloseTrade={(t) => setClosingTrade(t)}
+                        onPreviewChart={(src) => setLightboxSrc(src)}
+                      />
+                    ) : tab === 'calendar' ? (
+                      <CalendarView
+                        trades={trades}
+                        portfolio={portfolio}
+                        showExamples={showExamples}
+                        onSetShowExamples={setShowExamples}
+                        disableHotkeys={
+                          activeTab !== 'calendar' ||
+                          showTradeModal ||
+                          showPortfolioModal ||
+                          showSettingsModal ||
+                          showCsvImportModal ||
+                          Boolean(partialTrade || buybackTrade || closingTrade || lightboxSrc)
+                        }
+                        onNewTradeOnDate={(iso) => {
+                          setEditingTrade(null);
+                          setPrefillEntryDate(iso);
+                          setShowTradeModal(true);
+                        }}
+                        onEditTrade={(t) => {
+                          setEditingTrade(t);
+                          setPrefillEntryDate(null);
+                          setShowTradeModal(true);
+                        }}
+                        onPartialExit={(t) => setPartialTrade(t)}
+                        onBuyback={(t) => setBuybackTrade(t)}
+                        onCloseTrade={(t) => setClosingTrade(t)}
+                        onPreviewChart={(src) => setLightboxSrc(src)}
+                      />
+                    ) : tab === 'journal' ? (
+                      <TradeJournalView
+                        trades={trades}
+                        portfolio={portfolio}
+                        showExamples={showExamples}
+                        onSetShowExamples={setShowExamples}
+                        onRefresh={loadAll}
+                        onEditTrade={(t) => {
+                          setEditingTrade(t);
+                          setPrefillEntryDate(null);
+                          setShowTradeModal(true);
+                        }}
+                        onPreviewChart={(src) => setLightboxSrc(src)}
+                        onOpenCsvImport={() => setShowCsvImportModal(true)}
+                      />
+                    ) : (
+                      <AnalyticsView
+                        trades={trades}
+                        portfolio={portfolio}
+                        showExamples={showExamples}
+                        onToggleExamples={() => setShowExamples((v) => !v)}
+                        isActiveTab={activeTab === 'analytics'}
+                      />
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         )}
       </main>
 
       {showPortfolioModal && portfolio && (
         <EtfManagerModal
           portfolio={portfolio}
-          updateState={updateState}
-          appVersion={appVersion}
           onClose={() => setShowPortfolioModal(false)}
           onUpdated={loadAll}
+        />
+      )}
+
+      {showSettingsModal && (
+        <SettingsModal
+          portfolio={portfolio}
+          updateState={updateState}
+          appVersion={appVersion}
+          onClose={() => setShowSettingsModal(false)}
+          onUpdated={loadAll}
+          onOpenCsvImport={() => setShowCsvImportModal(true)}
+        />
+      )}
+
+      {showCsvImportModal && (
+        <CsvImportModal
+          onClose={() => setShowCsvImportModal(false)}
+          onImported={loadAll}
         />
       )}
 

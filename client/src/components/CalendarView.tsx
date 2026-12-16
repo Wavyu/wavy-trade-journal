@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react';
 import {
   CalendarDays,
@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { getBlurClass, usePrivacy } from '../lib/privacy';
 import {
   buildCalendarMonth,
   buildMonthActivityMap,
@@ -33,12 +34,14 @@ import {
   type RecentMonthPnl,
   type WeekBarSegment,
 } from '../lib/calendar';
-import { calcDaysHeld, calcUnrealizedPnl, formatDateEu, formatPct, formatUsd } from '../lib/strategy';
+import { calcDaysHeld, calcLiveR, calcUnrealizedPnl, formatDateEu, formatMoney, formatPct, formatPrice, toBaseAmount } from '../lib/strategy';
 import { ENTRY_LINE_LABELS, type PortfolioSummary, type Trade } from '../types/trading';
 
 interface CalendarViewProps {
   trades: Trade[];
   portfolio: PortfolioSummary | null;
+  showExamples?: boolean;
+  onSetShowExamples?: (next: boolean) => void;
   disableHotkeys?: boolean;
   onNewTradeOnDate: (isoDate: string) => void;
   onEditTrade: (trade: Trade) => void;
@@ -60,6 +63,7 @@ type CalendarTooltipState =
       x: number;
       y: number;
       ticker: string;
+      currency: string;
       pin: ExecutionPin;
     }
   | {
@@ -123,10 +127,13 @@ const WEEKDAY_HEADERS_7D = [
   { label: 'Sat', weekend: true },
   { label: 'Sun', weekend: true },
 ];
+const WEEKDAY_HEADERS_5D = WEEKDAY_HEADERS_7D.slice(0, 5);
 
 export function CalendarView({
   trades,
   portfolio,
+  showExamples: controlledShowExamples,
+  onSetShowExamples,
   disableHotkeys = false,
   onNewTradeOnDate,
   onEditTrade,
@@ -141,6 +148,7 @@ export function CalendarView({
     return { year: y, monthIndex0: m - 1 };
   }, [todayIso]);
 
+  const baseCurrency = portfolio?.metrics.baseCurrency || portfolio?.config.base_currency || 'USD';
   const [viewYear, setViewYear] = useState(initialDate.year);
   const [viewMonth, setViewMonth] = useState(initialDate.monthIndex0);
   const [previewOffset, setPreviewOffset] = useState(0);
@@ -148,13 +156,18 @@ export function CalendarView({
   const [includeWeekends, setIncludeWeekends] = useState(true);
   const [colorMode, setColorMode] = useState<CalendarColorMode>('outcome');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'CLOSED'>('ALL');
-  const [showExamples, setShowExamples] = useState(true);
+  const [localShowExamples, setLocalShowExamples] = useState(false);
+  const showExamples = controlledShowExamples ?? localShowExamples;
+  const setShowExamples = onSetShowExamples ?? setLocalShowExamples;
   const [hoveredTradeId, setHoveredTradeId] = useState<number | null>(null);
   const [selectedTradeId, setSelectedTradeId] = useState<number | null>(null);
   const [expandedWeeks, setExpandedWeeks] = useState<Record<string, boolean>>({});
   const [sidebarTab, setSidebarTab] = useState<'trades' | 'insights'>('trades');
   const [notesByMonth, setNotesByMonth] = useState<Record<string, string>>(() => readStoredNotes());
-  const [noteDraft, setNoteDraft] = useState('');
+  const [noteDraftState, setNoteDraftState] = useState<{ monthKey: string; value: string }>(() => ({
+    monthKey: '',
+    value: '',
+  }));
   const [noteStatus, setNoteStatus] = useState<'idle' | 'saving' | 'saved' | 'local'>('idle');
   const [noteFocused, setNoteFocused] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
@@ -167,9 +180,16 @@ export function CalendarView({
   const monthPickerRef = useRef<HTMLDivElement | null>(null);
   const monthSearchInputRef = useRef<HTMLInputElement | null>(null);
   const isCommittingSwipeRef = useRef(false);
+  const isRecenteringRef = useRef(false);
   const targetPanelRef = useRef(CENTER_PANEL_INDEX);
+  const lastStepAtRef = useRef(0);
   const scrollFallbackTimerRef = useRef<number | null>(null);
   const suppressClickRef = useRef(false);
+  const serverSyncedNotesRef = useRef<Record<string, string>>({});
+  const dirtyNoteMonthsRef = useRef<Set<string>>(new Set());
+  const activeMonthKeyRef = useRef('');
+  const noteDraftRef = useRef('');
+  const prevMonthKeyRef = useRef('');
   const mouseDragRef = useRef<{
     active: boolean;
     pointerId: number | null;
@@ -188,6 +208,7 @@ export function CalendarView({
 
   const demoCount = useMemo(() => trades.filter((t) => t.is_demo).length, [trades]);
   const swingTargetUsd = portfolio?.metrics.swingTargetUsd ?? 27500;
+  const swingTargetPct = portfolio?.metrics.swingTargetPct ?? 55;
 
   const filteredTrades = useMemo(() => {
     return trades.filter((t) => {
@@ -198,32 +219,79 @@ export function CalendarView({
     });
   }, [trades, showExamples, statusFilter]);
 
-  const sectorColorMap = useMemo(() => buildSectorColorMap(trades), [trades]);
+  const sectorColorMap = useMemo(() => buildSectorColorMap(filteredTrades), [filteredTrades]);
+
+  // Memoized per-filter month cache so preloaded & visited months reuse identical objects in O(1)
+  const monthPanelCache = useMemo(
+    () => new Map<string, { monthData: CalendarMonthData; recentMonths: RecentMonthPnl[] }>(),
+    [filteredTrades, includeWeekends, todayIso, swingTargetUsd, showExamples]
+  );
+
+  const getOrBuildMonthPanel = useCallback(
+    (year: number, monthIndex0: number) => {
+      const cacheKey = `${year}-${monthIndex0}`;
+      const existing = monthPanelCache.get(cacheKey);
+      if (existing) return existing;
+      const built = {
+        monthData: buildCalendarMonth(year, monthIndex0, filteredTrades, {
+          includeWeekends,
+          todayIso,
+          swingTargetUsd,
+          includeDemo: showExamples,
+        }),
+        recentMonths: buildRecentMonthsPnl(year, monthIndex0, filteredTrades, 6, {
+          includeDemo: showExamples,
+        }),
+      };
+      monthPanelCache.set(cacheKey, built);
+      return built;
+    },
+    [monthPanelCache, filteredTrades, includeWeekends, todayIso, swingTargetUsd, showExamples]
+  );
 
   const panels = useMemo(
     () =>
       PANEL_OFFSETS.map((offset) => {
         const { year, monthIndex0 } = shiftYearMonth(viewYear, viewMonth, offset);
+        const cached = getOrBuildMonthPanel(year, monthIndex0);
         return {
           offset,
           year,
           monthIndex0,
-          monthData: buildCalendarMonth(year, monthIndex0, filteredTrades, {
-            includeWeekends,
-            todayIso,
-            swingTargetUsd,
-          }),
-          recentMonths: buildRecentMonthsPnl(year, monthIndex0, trades, 6),
+          monthData: cached.monthData,
+          recentMonths: cached.recentMonths,
         };
       }),
-    [viewYear, viewMonth, filteredTrades, includeWeekends, todayIso, swingTargetUsd, trades]
+    [viewYear, viewMonth, getOrBuildMonthPanel]
   );
 
+  // Quietly pre-warm the outer next/prev months (-3 and +3) so rapid continuous swipes stay instant
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      for (const offset of [-3, 3]) {
+        const { year, monthIndex0 } = shiftYearMonth(viewYear, viewMonth, offset);
+        getOrBuildMonthPanel(year, monthIndex0);
+      }
+    }, 30);
+    return () => window.clearTimeout(timer);
+  }, [viewYear, viewMonth, getOrBuildMonthPanel]);
+
   const monthData = panels[CENTER_PANEL_INDEX].monthData;
+  const noteDraft =
+    noteDraftState.monthKey === monthData.monthKey
+      ? noteDraftState.value
+      : notesByMonth[monthData.monthKey] ?? '';
+
+  const setNoteDraft = useCallback(
+    (nextValue: string) => {
+      setNoteDraftState({ monthKey: activeMonthKeyRef.current, value: nextValue });
+    },
+    []
+  );
 
   const monthActivity = useMemo(
-    () => buildMonthActivityMap(filteredTrades, todayIso),
-    [filteredTrades, todayIso]
+    () => buildMonthActivityMap(filteredTrades, todayIso, { includeDemo: showExamples }),
+    [filteredTrades, todayIso, showExamples]
   );
 
   const parsedMonthMatch = useMemo(
@@ -253,7 +321,7 @@ export function CalendarView({
       }
     };
     const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (!disableHotkeys && e.key === 'Escape') {
         setShowMonthPicker(false);
       }
     };
@@ -263,9 +331,44 @@ export function CalendarView({
       document.removeEventListener('mousedown', handleOutside);
       window.removeEventListener('keydown', handleEsc);
     };
-  }, [showMonthPicker]);
+  }, [showMonthPicker, disableHotkeys]);
 
-  // Hydrate monthly reflection notes from SQLite API on mount
+  // Keep refs synced for flush-on-month-switch & async status guards
+  activeMonthKeyRef.current = monthData.monthKey;
+  noteDraftRef.current = noteDraft;
+
+  const persistMonthlyNote = useCallback(async (monthKey: string, content: string) => {
+    const lastServerVal = serverSyncedNotesRef.current[monthKey];
+    if (lastServerVal !== undefined && content === lastServerVal) {
+      dirtyNoteMonthsRef.current.delete(monthKey);
+      return;
+    }
+
+    dirtyNoteMonthsRef.current.add(monthKey);
+    setNotesByMonth((prev) => {
+      if ((prev[monthKey] ?? '') === content) return prev;
+      const next = { ...prev, [monthKey]: content };
+      writeStoredNotes(next);
+      return next;
+    });
+    if (activeMonthKeyRef.current === monthKey) {
+      setNoteStatus('saving');
+    }
+    try {
+      await api.saveMonthlyNote(monthKey, content);
+      serverSyncedNotesRef.current[monthKey] = content;
+      dirtyNoteMonthsRef.current.delete(monthKey);
+      if (activeMonthKeyRef.current === monthKey) {
+        setNoteStatus('saved');
+      }
+    } catch {
+      if (activeMonthKeyRef.current === monthKey) {
+        setNoteStatus('local');
+      }
+    }
+  }, []);
+
+  // Hydrate monthly reflection notes from SQLite API on mount (without overwriting dirty edits)
   useEffect(() => {
     let active = true;
     api
@@ -276,10 +379,23 @@ export function CalendarView({
           const merged = { ...prev };
           for (const row of rows) {
             if (row && typeof row.month_key === 'string') {
-              merged[row.month_key] = row.content ?? '';
+              const serverContent = row.content ?? '';
+              serverSyncedNotesRef.current[row.month_key] = serverContent;
+              if (!dirtyNoteMonthsRef.current.has(row.month_key)) {
+                merged[row.month_key] = serverContent;
+              }
             }
           }
           writeStoredNotes(merged);
+          if (
+            !dirtyNoteMonthsRef.current.has(activeMonthKeyRef.current) &&
+            !noteFocused
+          ) {
+            setNoteDraftState({
+              monthKey: activeMonthKeyRef.current,
+              value: merged[activeMonthKeyRef.current] ?? '',
+            });
+          }
           return merged;
         });
       })
@@ -291,55 +407,34 @@ export function CalendarView({
     };
   }, []);
 
-  // Keep draft synced when switching months
+  // Flush dirty note and cleanly reset draft/focus when switching months
   useEffect(() => {
-    if (noteFocused) return;
-    setNoteDraft(notesByMonth[monthData.monthKey] ?? '');
-    setNoteStatus('idle');
-  }, [monthData.monthKey, notesByMonth, noteFocused]);
-
-  const persistMonthlyNote = useCallback(
-    async (monthKey: string, content: string) => {
-      const prevSaved = notesByMonth[monthKey] ?? '';
-      if (content === prevSaved) return;
-
-      setNotesByMonth((prev) => {
-        const next = { ...prev, [monthKey]: content };
-        writeStoredNotes(next);
-        return next;
-      });
-      setNoteStatus('saving');
-      try {
-        await api.saveMonthlyNote(monthKey, content);
-        setNoteStatus('saved');
-      } catch {
-        setNoteStatus('local');
+    const prevKey = prevMonthKeyRef.current;
+    if (prevKey && prevKey !== monthData.monthKey) {
+      const prevStored = notesByMonth[prevKey] ?? '';
+      if (noteDraftRef.current !== prevStored || dirtyNoteMonthsRef.current.has(prevKey)) {
+        void persistMonthlyNote(prevKey, noteDraftRef.current);
       }
-    },
-    [notesByMonth]
-  );
+    }
+    prevMonthKeyRef.current = monthData.monthKey;
+    setNoteFocused(false);
+    setNoteDraftState({
+      monthKey: monthData.monthKey,
+      value: notesByMonth[monthData.monthKey] ?? '',
+    });
+    setNoteStatus('idle');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [monthData.monthKey]);
 
   const selectedTrade = useMemo(
     () => (selectedTradeId !== null ? trades.find((t) => t.id === selectedTradeId) ?? null : null),
     [trades, selectedTradeId]
   );
 
-  const latestTradeJump = useMemo(() => {
-    if (filteredTrades.length === 0) return null;
-    let latestIso = '';
-    for (const t of filteredTrades) {
-      const candidate = (t.exit_date || t.entry_date || '').slice(0, 10);
-      if (candidate > latestIso) latestIso = candidate;
-    }
-    if (!latestIso) return null;
-    const [y, m] = latestIso.split('-').map(Number);
-    if (!Number.isFinite(y) || !Number.isFinite(m)) return null;
-    return {
-      year: y,
-      monthIndex0: m - 1,
-      label: getMonthLabel(y, m - 1),
-    };
-  }, [filteredTrades]);
+  const currentMonthLabel = useMemo(
+    () => getMonthLabel(initialDate.year, initialDate.monthIndex0),
+    [initialDate.year, initialDate.monthIndex0]
+  );
 
   useEffect(() => {
     if (isDragging || selectedTradeId !== null) {
@@ -348,7 +443,7 @@ export function CalendarView({
   }, [isDragging, selectedTradeId]);
 
   useEffect(() => {
-    if (!selectedTrade) return;
+    if (!selectedTrade || disableHotkeys) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setSelectedTradeId(null);
@@ -356,14 +451,36 @@ export function CalendarView({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedTrade]);
+  }, [selectedTrade, disableHotkeys]);
 
   const navigateToMonth = useCallback(
     (targetYear: number, targetMonth: number) => {
       const currentTotal = viewYear * 12 + viewMonth;
       const targetTotal = targetYear * 12 + targetMonth;
-      if (targetTotal === currentTotal) return;
-      setSlideDirection(targetTotal > currentTotal ? 'next' : 'prev');
+      const delta = targetTotal - currentTotal;
+      const el = carouselRef.current;
+      const w = el?.clientWidth ?? 0;
+
+      if (delta === 0) {
+        if (el && w > 0) {
+          targetPanelRef.current = CENTER_PANEL_INDEX;
+          el.scrollTo({ left: CENTER_PANEL_INDEX * w, behavior: 'smooth' });
+        }
+        setPreviewOffset(0);
+        return;
+      }
+
+      // If target month is already preloaded in the 5-panel carousel, glide directly to it
+      if (Math.abs(delta) <= 2 && el && w > 0) {
+        const nextPanel = CENTER_PANEL_INDEX + delta;
+        targetPanelRef.current = nextPanel;
+        setSlideDirection(null);
+        el.scrollTo({ left: nextPanel * w, behavior: 'smooth' });
+        return;
+      }
+
+      setPreviewOffset(0);
+      setSlideDirection(delta > 0 ? 'next' : 'prev');
       setViewYear(targetYear);
       setViewMonth(targetMonth);
     },
@@ -373,6 +490,8 @@ export function CalendarView({
   const stepByMonthsImmediate = useCallback(
     (delta: number) => {
       const next = shiftYearMonth(viewYear, viewMonth, delta);
+      // Reset previewOffset in the exact same React render batch to prevent 1-frame overshoot/flicker
+      setPreviewOffset(0);
       setViewYear(next.year);
       setViewMonth(next.monthIndex0);
     },
@@ -383,19 +502,22 @@ export function CalendarView({
     (dir: -1 | 1) => {
       const el = carouselRef.current;
       const w = el?.clientWidth ?? 0;
+      const now = performance.now();
       if (el && w > 0) {
+        const recentStep = now - lastStepAtRef.current < 650;
         const basePanel =
-          Math.abs(el.scrollLeft - targetPanelRef.current * w) > w * 0.6
-            ? Math.max(0, Math.min(4, Math.round(el.scrollLeft / w)))
-            : targetPanelRef.current;
+          recentStep || Math.abs(el.scrollLeft - targetPanelRef.current * w) <= w * 0.6
+            ? targetPanelRef.current
+            : Math.max(0, Math.min(4, Math.round(el.scrollLeft / w)));
         const nextPanel = basePanel + dir;
+        lastStepAtRef.current = now;
         if (nextPanel >= 0 && nextPanel <= 4) {
           targetPanelRef.current = nextPanel;
           setSlideDirection(null);
           el.scrollTo({ left: nextPanel * w, behavior: 'smooth' });
           return;
         }
-        const delta = targetPanelRef.current - CENTER_PANEL_INDEX + dir;
+        const delta = basePanel - CENTER_PANEL_INDEX + dir;
         setSlideDirection(dir > 0 ? 'next' : 'prev');
         stepByMonthsImmediate(delta);
         return;
@@ -438,10 +560,16 @@ export function CalendarView({
     if (!el) return;
     const w = el.clientWidth;
     if (w <= 0) return;
+    const centerLeft = w * CENTER_PANEL_INDEX;
+    if (Math.abs(el.scrollLeft - centerLeft) < 0.5) return;
+    isRecenteringRef.current = true;
     el.style.scrollSnapType = 'none';
-    el.scrollLeft = w * CENTER_PANEL_INDEX;
+    el.scrollLeft = centerLeft;
     void el.offsetWidth;
     el.style.scrollSnapType = 'x mandatory';
+    window.requestAnimationFrame(() => {
+      isRecenteringRef.current = false;
+    });
   }, []);
 
   // Recenter synchronously after every month change so the swap is invisible
@@ -449,7 +577,6 @@ export function CalendarView({
     recenterCarousel();
     isCommittingSwipeRef.current = false;
     targetPanelRef.current = CENTER_PANEL_INDEX;
-    setPreviewOffset(0);
   }, [viewYear, viewMonth, recenterCarousel]);
 
   // Keep centered on container resize
@@ -485,14 +612,18 @@ export function CalendarView({
     };
 
     const handleScroll = () => {
-      setHoverTooltip(null);
       const w = el.clientWidth;
+      if (isRecenteringRef.current && w > 0 && Math.abs(el.scrollLeft - CENTER_PANEL_INDEX * w) < 2) {
+        isRecenteringRef.current = false;
+        return;
+      }
+      setHoverTooltip(null);
       if (w > 0) {
         const ratio = el.scrollLeft / w;
         const nextPreview = Math.max(-2, Math.min(2, Math.round(ratio) - CENTER_PANEL_INDEX));
         setPreviewOffset((prev) => (prev === nextPreview ? prev : nextPreview));
 
-        const delayMs = ratio <= 0.05 || ratio >= 3.95 ? 45 : 90;
+        const delayMs = ratio <= 0.05 || ratio >= 3.95 ? 45 : 70;
         if (scrollFallbackTimerRef.current !== null) {
           window.clearTimeout(scrollFallbackTimerRef.current);
         }
@@ -630,10 +761,19 @@ export function CalendarView({
         }
       }
       targetPanelRef.current = targetPanel;
-      if (w > 0) {
-        el.scrollTo({ left: targetPanel * w, behavior: 'smooth' });
-      }
       setIsDragging(false);
+      if (w > 0) {
+        const targetLeft = targetPanel * w;
+        if (Math.abs(el.scrollLeft - targetLeft) < 2) {
+          if (targetPanel !== CENTER_PANEL_INDEX) {
+            isCommittingSwipeRef.current = true;
+            setSlideDirection(null);
+            navActionsRef.current.stepByMonthsImmediate(targetPanel - CENTER_PANEL_INDEX);
+          }
+        } else {
+          el.scrollTo({ left: targetLeft, behavior: 'smooth' });
+        }
+      }
       window.setTimeout(() => {
         suppressClickRef.current = false;
       }, 0);
@@ -648,21 +788,21 @@ export function CalendarView({
     }
   };
 
+  const displayedPanel = panels[CENTER_PANEL_INDEX + previewOffset] ?? panels[CENTER_PANEL_INDEX];
+  const displayedMonthData = displayedPanel.monthData;
+
   const displayedTarget = useMemo(
-    () => shiftYearMonth(viewYear, viewMonth, previewOffset),
-    [viewYear, viewMonth, previewOffset]
+    () => ({ year: displayedPanel.year, monthIndex0: displayedPanel.monthIndex0 }),
+    [displayedPanel.year, displayedPanel.monthIndex0]
   );
 
-  const displayedMonthLabel = useMemo(
-    () => getMonthLabel(displayedTarget.year, displayedTarget.monthIndex0),
-    [displayedTarget.year, displayedTarget.monthIndex0]
-  );
+  const displayedMonthLabel = displayedMonthData.monthLabel;
 
   const isViewingCurrentMonth =
     displayedTarget.year === initialDate.year &&
     displayedTarget.monthIndex0 === initialDate.monthIndex0;
 
-  const dayHeaders = includeWeekends ? WEEKDAY_HEADERS_7D : WEEKDAY_HEADERS_7D.slice(0, 5);
+  const dayHeaders = includeWeekends ? WEEKDAY_HEADERS_7D : WEEKDAY_HEADERS_5D;
   const colCount = dayHeaders.length;
 
   return (
@@ -946,6 +1086,7 @@ export function CalendarView({
 
           {/* Status Filter */}
           <select
+            aria-label="Filter trades by status"
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value as typeof statusFilter)}
             className="glass-input rounded-lg px-2.5 py-1.5 text-xs"
@@ -985,10 +1126,10 @@ export function CalendarView({
             ))}
           {colorMode === 'entry_line' && (
             <>
-              <LegendDot color="#30D158" label="HTF + LTF Green" />
-              <LegendDot color="#E5B84B" label="HTF Yellow Min" />
-              <LegendDot color="#FF453A" label="Red Safe Line" />
-              <LegendDot color="#64D2FF" label="LTF Only" />
+              <LegendDot color="#30D158" label={ENTRY_LINE_LABELS.HTF_LTF_CONFLUENCE.short} />
+              <LegendDot color="#E5B84B" label={ENTRY_LINE_LABELS.HTF_MIN.short} />
+              <LegendDot color="#FF453A" label={ENTRY_LINE_LABELS.SAFE_LINE.short} />
+              <LegendDot color="#64D2FF" label={ENTRY_LINE_LABELS.LTF_ONLY.short} />
             </>
           )}
         </div>
@@ -1011,27 +1152,26 @@ export function CalendarView({
         </div>
       </div>
 
-      {/* Empty Month Quick-Jump Helper */}
-      {monthData.summary.overlappingCount === 0 && (
+      {/* Empty Month Quick-Jump Helper (tracks displayed month immediately while swiping) */}
+      {displayedMonthData.summary.overlappingCount === 0 && (
         <div className="glass-panel flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-3 text-xs">
           <div className="flex items-center gap-2 text-[#A1A1AA]">
             <CalendarDays className="h-4 w-4 text-[#8E8E93]" />
-            <span>No swings overlap {monthData.monthLabel} under the current filters.</span>
+            <span>No swings overlap {displayedMonthData.monthLabel} under the current filters.</span>
           </div>
           <div className="flex items-center gap-2">
-            {latestTradeJump &&
-              (latestTradeJump.year !== viewYear || latestTradeJump.monthIndex0 !== viewMonth) && (
-                <button
-                  type="button"
-                  onClick={() => navigateToMonth(latestTradeJump.year, latestTradeJump.monthIndex0)}
-                  className="btn-pro-ghost px-3 py-1.5 text-xs"
-                >
-                  Jump to Latest ({latestTradeJump.label})
-                </button>
-              )}
+            {!isViewingCurrentMonth && (
+              <button
+                type="button"
+                onClick={goToday}
+                className="btn-pro-ghost px-3 py-1.5 text-xs"
+              >
+                Jump to Current Month ({currentMonthLabel})
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => onNewTradeOnDate(`${monthData.monthKey}-01`)}
+              onClick={() => onNewTradeOnDate(`${displayedMonthData.monthKey}-01`)}
               className="btn-pro-primary px-3 py-1.5 text-xs"
             >
               <Plus className="h-3.5 w-3.5" />
@@ -1057,17 +1197,20 @@ export function CalendarView({
           const isCurr = p.offset === 0;
           return (
             <CalendarMonthPanel
-              key={`${p.offset}-${p.monthData.monthKey}`}
+              key={p.monthData.monthKey}
               monthData={p.monthData}
               recentMonths={p.recentMonths}
               isCurrentPanel={isCurr}
               slideDirection={isCurr ? slideDirection : null}
               includeWeekends={includeWeekends}
+              showExamples={showExamples}
               dayHeaders={dayHeaders}
               colCount={colCount}
               colorMode={colorMode}
               sectorColorMap={sectorColorMap}
               swingTargetUsd={swingTargetUsd}
+              swingTargetPct={swingTargetPct}
+              baseCurrency={baseCurrency}
               expandedWeeks={expandedWeeks}
               setExpandedWeeks={setExpandedWeeks}
               hoveredTradeId={hoveredTradeId}
@@ -1091,12 +1234,15 @@ export function CalendarView({
       </div>
 
       {/* Apple Pro Floating Tooltip Card */}
-      {hoverTooltip && !isDragging && <CalendarHoverTooltipCard tooltip={hoverTooltip} />}
+      {hoverTooltip && !isDragging && (
+        <CalendarHoverTooltipCard tooltip={hoverTooltip} baseCurrency={baseCurrency} />
+      )}
 
       {/* Slide-Over Trade Inspector Drawer */}
       {selectedTrade && (
         <TradeInspectorDrawer
           trade={selectedTrade}
+          baseCurrency={baseCurrency}
           onClose={() => setSelectedTradeId(null)}
           onEdit={() => onEditTrade(selectedTrade)}
           onPartialExit={() => onPartialExit(selectedTrade)}
@@ -1115,11 +1261,14 @@ interface CalendarMonthPanelProps {
   isCurrentPanel: boolean;
   slideDirection: 'next' | 'prev' | null;
   includeWeekends: boolean;
+  showExamples: boolean;
   dayHeaders: Array<{ label: string; weekend: boolean }>;
   colCount: number;
   colorMode: CalendarColorMode;
   sectorColorMap: Map<string, string>;
   swingTargetUsd: number;
+  swingTargetPct: number;
+  baseCurrency: string;
   expandedWeeks: Record<string, boolean>;
   setExpandedWeeks: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
   hoveredTradeId: number | null;
@@ -1131,7 +1280,7 @@ interface CalendarMonthPanelProps {
   sidebarTab: 'trades' | 'insights';
   setSidebarTab: React.Dispatch<React.SetStateAction<'trades' | 'insights'>>;
   noteDraft: string;
-  setNoteDraft: React.Dispatch<React.SetStateAction<string>>;
+  setNoteDraft: (value: string) => void;
   noteStatus: 'idle' | 'saving' | 'saved' | 'local';
   noteFocused: boolean;
   setNoteFocused: React.Dispatch<React.SetStateAction<boolean>>;
@@ -1139,17 +1288,20 @@ interface CalendarMonthPanelProps {
   onNavigateMonth: (year: number, monthIndex0: number) => void;
 }
 
-function CalendarMonthPanel({
+const CalendarMonthPanel = memo(function CalendarMonthPanel({
   monthData,
   recentMonths,
   isCurrentPanel,
   slideDirection,
   includeWeekends,
+  showExamples,
   dayHeaders,
   colCount,
   colorMode,
   sectorColorMap,
   swingTargetUsd,
+  swingTargetPct,
+  baseCurrency,
   expandedWeeks,
   setExpandedWeeks,
   hoveredTradeId,
@@ -1168,6 +1320,8 @@ function CalendarMonthPanel({
   onPersistNote,
   onNavigateMonth,
 }: CalendarMonthPanelProps) {
+  const { blurPnl } = usePrivacy();
+
   return (
     <div
       className={`calendar-snap-panel flex flex-col lg:flex-row lg:items-stretch ${
@@ -1224,7 +1378,8 @@ function CalendarMonthPanel({
               >
                 {/* Background Day Cells */}
                 <div
-                  className={`grid h-full divide-x divide-white/[0.06] ${
+                  style={{ minHeight: `${rowMinHeight}px` }}
+                  className={`grid divide-x divide-white/[0.06] ${
                     includeWeekends ? 'grid-cols-7' : 'grid-cols-5'
                   }`}
                 >
@@ -1342,9 +1497,13 @@ function CalendarMonthPanel({
                     : 'text-[#FF453A]'
                 }`}
               >
-                {monthData.summary.closedCount > 0
-                  ? formatUsd(monthData.summary.realizedPnlUsd, true)
-                  : '—'}
+                {monthData.summary.closedCount > 0 ? (
+                  <span className={getBlurClass(blurPnl, 'hero')}>
+                    {formatMoney(monthData.summary.realizedPnlUsd, baseCurrency, true)}
+                  </span>
+                ) : (
+                  '—'
+                )}
               </span>
               <span className="text-[11px] text-[#636366] tabular-nums">
                 {monthData.summary.closedCount} closed
@@ -1353,15 +1512,15 @@ function CalendarMonthPanel({
 
             {monthData.summary.activeTradesInMonth.length > 0 && (
               <div className="mt-1 flex items-center justify-between text-[11px] tabular-nums">
-                <span className="text-[#8E8E93]">Open Unrealized</span>
+                <span className="text-[#8E8E93]">Open Projected</span>
                 <span
                   className={`font-medium ${
                     monthData.summary.activeUnrealizedPnlUsd >= 0
                       ? 'text-[#30D158]'
                       : 'text-[#FF453A]'
-                  }`}
+                  } ${getBlurClass(blurPnl, 'sm')}`}
                 >
-                  {formatUsd(monthData.summary.activeUnrealizedPnlUsd, true)}
+                  {formatMoney(monthData.summary.activeUnrealizedPnlUsd, baseCurrency, true)}
                 </span>
               </div>
             )}
@@ -1400,7 +1559,7 @@ function CalendarMonthPanel({
             </div>
 
             <div
-              title={`Peak deployed: ${formatUsd(monthData.summary.peakDeployedUsd)} of ${formatUsd(swingTargetUsd)} (55% swing pool)`}
+              title={`Peak deployed: ${formatMoney(monthData.summary.peakDeployedUsd, baseCurrency)} of ${formatMoney(swingTargetUsd, baseCurrency)} (${swingTargetPct}% swing pool)`}
             >
               <div className="flex items-center justify-between text-[10px] tabular-nums">
                 <span className="text-[#8E8E93]">Peak Pool</span>
@@ -1431,7 +1590,7 @@ function CalendarMonthPanel({
                 />
               </div>
               <div className="mt-0.5 truncate text-[10px] text-[#636366] tabular-nums">
-                {formatUsd(monthData.summary.peakDeployedUsd)}
+                {formatMoney(monthData.summary.peakDeployedUsd, baseCurrency)}
               </div>
             </div>
           </div>
@@ -1497,6 +1656,11 @@ function CalendarMonthPanel({
                             <span className="truncate font-semibold text-[#F5F5F7]">
                               {at.ticker}
                             </span>
+                            {at.is_demo && (
+                              <span className="rounded border border-white/15 bg-white/[0.04] px-1 text-[8px] font-medium uppercase text-[#8E8E93]">
+                                Demo
+                              </span>
+                            )}
                             {hasWarn && (
                               <span
                                 className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#FF453A]"
@@ -1552,8 +1716,15 @@ function CalendarMonthPanel({
                             : 'bg-white/[0.025]'
                         }`}
                       >
-                        <span className="truncate font-semibold text-[#F5F5F7]">
-                          {ct.ticker}
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <span className="truncate font-semibold text-[#F5F5F7]">
+                            {ct.ticker}
+                          </span>
+                          {ct.is_demo && (
+                            <span className="rounded border border-white/15 bg-white/[0.04] px-1 text-[8px] font-medium uppercase text-[#8E8E93]">
+                              Demo
+                            </span>
+                          )}
                         </span>
                         <span className="flex shrink-0 items-center gap-1.5">
                           <span
@@ -1561,9 +1732,9 @@ function CalendarMonthPanel({
                               ct.realized_pnl_usd >= 0
                                 ? 'text-[#30D158]'
                                 : 'text-[#FF453A]'
-                            }`}
+                            } ${getBlurClass(blurPnl, 'sm')}`}
                           >
-                            {formatUsd(ct.realized_pnl_usd, true)}
+                            {formatMoney(ct.realized_pnl_usd, ct.currency || baseCurrency, true)}
                           </span>
                           <span className="text-[10px] text-[#636366]">
                             {ct.r_multiple >= 0
@@ -1580,7 +1751,9 @@ function CalendarMonthPanel({
               {monthData.summary.activeTradesInMonth.length === 0 &&
                 monthData.summary.closedTrades.length === 0 && (
                   <div className="rounded-lg border border-white/[0.05] bg-white/[0.015] px-3 py-2.5 text-center text-[11px] text-[#636366]">
-                    No real trades in {monthData.monthLabel.split(' ')[0]}
+                    {showExamples
+                      ? `No trades in ${monthData.monthLabel.split(' ')[0]}`
+                      : `No real trades in ${monthData.monthLabel.split(' ')[0]}`}
                   </div>
                 )}
 
@@ -1602,33 +1775,31 @@ function CalendarMonthPanel({
                     </span>
                   )}
                 </div>
-                {isCurrentPanel ? (
-                  <textarea
-                    rows={noteFocused ? 4 : 2}
-                    value={noteDraft}
-                    onChange={(e) => setNoteDraft(e.target.value)}
-                    onFocus={() => setNoteFocused(true)}
-                    onBlur={() => {
-                      setNoteFocused(false);
-                      onPersistNote(monthData.monthKey, noteDraft);
-                    }}
-                    onKeyDown={(e) => {
-                      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                        e.currentTarget.blur();
-                      }
-                    }}
-                    placeholder="Notes on market regime or lessons..."
-                    className="glass-input w-full resize-none rounded-lg px-2.5 py-2 text-[11px] leading-relaxed"
-                  />
-                ) : (
-                  <div className="glass-input min-h-[52px] w-full rounded-lg px-2.5 py-2 text-[11px] leading-relaxed text-[#636366]">
-                    {noteDraft ? (
-                      <span className="line-clamp-2 text-[#D4D4D8]">{noteDraft}</span>
-                    ) : (
-                      'Notes on market regime or lessons...'
-                    )}
-                  </div>
-                )}
+                <textarea
+                  aria-label={`Monthly reflection notes for ${monthData.monthLabel}`}
+                  rows={isCurrentPanel && noteFocused ? 4 : 2}
+                  readOnly={!isCurrentPanel}
+                  tabIndex={isCurrentPanel ? 0 : -1}
+                  value={noteDraft}
+                  onChange={(e) => {
+                    if (isCurrentPanel) setNoteDraft(e.target.value);
+                  }}
+                  onFocus={() => {
+                    if (isCurrentPanel) setNoteFocused(true);
+                  }}
+                  onBlur={() => {
+                    if (!isCurrentPanel) return;
+                    setNoteFocused(false);
+                    void onPersistNote(monthData.monthKey, noteDraft);
+                  }}
+                  onKeyDown={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                      e.currentTarget.blur();
+                    }
+                  }}
+                  placeholder="Notes on market regime or lessons..."
+                  className="glass-input w-full resize-none rounded-lg px-2.5 py-2 text-[11px] leading-relaxed"
+                />
               </div>
             </div>
           ) : (
@@ -1686,8 +1857,18 @@ function CalendarMonthPanel({
                         {monthData.summary.bestTrade.ticker}
                       </strong>
                     </span>
-                    <span className="font-medium text-[#30D158]">
-                      {formatUsd(monthData.summary.bestTrade.realized_pnl_usd, true)}
+                    <span
+                      className={`font-medium ${
+                        monthData.summary.bestTrade.realized_pnl_usd >= 0
+                          ? 'text-[#30D158]'
+                          : 'text-[#FF453A]'
+                      } ${getBlurClass(blurPnl, 'sm')}`}
+                    >
+                      {formatMoney(
+                        monthData.summary.bestTrade.realized_pnl_usd,
+                        monthData.summary.bestTrade.currency || baseCurrency,
+                        true
+                      )}
                     </span>
                   </button>
                 )}
@@ -1711,9 +1892,13 @@ function CalendarMonthPanel({
                         monthData.summary.worstTrade.realized_pnl_usd >= 0
                           ? 'text-[#30D158]'
                           : 'text-[#FF453A]'
-                      }`}
+                      } ${getBlurClass(blurPnl, 'sm')}`}
                     >
-                      {formatUsd(monthData.summary.worstTrade.realized_pnl_usd, true)}
+                      {formatMoney(
+                        monthData.summary.worstTrade.realized_pnl_usd,
+                        monthData.summary.worstTrade.currency || baseCurrency,
+                        true
+                      )}
                     </span>
                   </button>
                 )}
@@ -1904,7 +2089,7 @@ function CalendarMonthPanel({
       </aside>
     </div>
   );
-}
+});
 
 function LegendDot({ color, label }: { color: string; label: string }) {
   return (
@@ -1995,21 +2180,23 @@ function TradeSpanPill({
         }`}
       >
         {/* Left Label */}
-        <span className="flex min-w-0 items-center gap-1 px-2">
-          {!startsInWeek && <span className="text-[10px] text-[#8E8E93]">‹</span>}
+        <span className="flex min-w-0 items-center gap-1 overflow-hidden px-1.5">
+          {!startsInWeek && <span className="shrink-0 text-[10px] text-[#8E8E93]">‹</span>}
           <span className="truncate font-semibold tracking-tight text-[#F5F5F7]">
             {trade.ticker}
           </span>
           {hasWarning && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#FF453A]" />}
           {trade.status === 'PARTIAL' && spanCols >= 2 && (
             <span className="shrink-0 rounded bg-[#E5B84B]/20 px-1 text-[9px] font-medium text-[#E5B84B]">
-              50%
+              {trade.shares > 0
+                ? `${Math.max(1, Math.min(99, Math.round((trade.remaining_shares / trade.shares) * 100)))}%`
+                : 'Part'}
             </span>
           )}
         </span>
 
         {/* Right Performance + Days */}
-        <span className="flex shrink-0 items-center gap-1 pr-2 tabular-nums">
+        <span className="flex shrink-0 items-center gap-1 pr-1.5 tabular-nums">
           <span className={`font-medium ${theme.pnlClass}`}>{formatPct(returnPct, true)}</span>
           {spanCols >= 2 && (
             <span className="text-[10px] text-[#A1A1AA]">· {daysHeld}d</span>
@@ -2021,7 +2208,10 @@ function TradeSpanPill({
 
         {/* Execution Pins (Partial Exits / EMA Buybacks) */}
         {executionsInWeek.map((pin) => {
-          const pinLeftPct = ((pin.colIndex - startCol + 0.5) / spanCols) * 100;
+          const sameColPins = executionsInWeek.filter((p) => p.colIndex === pin.colIndex);
+          const idxInCol = sameColPins.findIndex((p) => p.execution.id === pin.execution.id);
+          const colOffset = sameColPins.length > 1 ? (idxInCol - (sameColPins.length - 1) / 2) * 0.22 : 0;
+          const pinLeftPct = ((pin.colIndex - startCol + 0.5 + colOffset) / spanCols) * 100;
           const isPartial = pin.execution.execution_type === 'PARTIAL_EXIT';
 
           return (
@@ -2035,6 +2225,7 @@ function TradeSpanPill({
                   x: e.clientX,
                   y: e.clientY,
                   ticker: trade.ticker,
+                  currency: trade.currency || 'USD',
                   pin,
                 });
               }}
@@ -2045,10 +2236,14 @@ function TradeSpanPill({
                   x: e.clientX,
                   y: e.clientY,
                   ticker: trade.ticker,
+                  currency: trade.currency || 'USD',
                   pin,
                 });
               }}
-              onMouseLeave={() => onTooltipChange(null)}
+              onMouseLeave={(e) => {
+                e.stopPropagation();
+                onTooltipChange({ kind: 'trade', x: e.clientX, y: e.clientY, segment });
+              }}
               className={`pointer-events-auto absolute -bottom-[4px] z-30 h-2 w-2 -translate-x-1/2 rotate-45 border border-[#0a0a0c] ${
                 isPartial ? 'bg-[#E5B84B]' : 'bg-[#64D2FF]'
               }`}
@@ -2060,22 +2255,31 @@ function TradeSpanPill({
   );
 }
 
-function CalendarHoverTooltipCard({ tooltip }: { tooltip: CalendarTooltipState }) {
+function CalendarHoverTooltipCard({
+  tooltip,
+  baseCurrency,
+}: {
+  tooltip: CalendarTooltipState;
+  baseCurrency: string;
+}) {
+  const { blurPnl } = usePrivacy();
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
   const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
 
-  const rawLeft = tooltip.x + 280 > vw ? tooltip.x - 260 : tooltip.x + 14;
-  const rawTop = tooltip.y + 170 > vh ? tooltip.y - 150 : tooltip.y + 14;
-  const left = Math.max(12, rawLeft);
-  const top = Math.max(12, rawTop);
+  const estW = 276;
+  const estH = 196;
+  const rawLeft = tooltip.x + estW + 16 > vw ? tooltip.x - estW - 8 : tooltip.x + 14;
+  const rawTop = tooltip.y + estH + 16 > vh ? tooltip.y - estH - 8 : tooltip.y + 14;
+  const left = Math.max(12, Math.min(vw - estW - 12, rawLeft));
+  const top = Math.max(12, Math.min(vh - estH - 12, rawTop));
 
   const cardStyle = {
     left: `${left}px`,
     top: `${top}px`,
-    backgroundColor: 'rgba(22, 22, 26, 0.94)',
-    border: '1px solid rgba(255, 255, 255, 0.12)',
+    backgroundColor: 'var(--tooltip-bg)',
+    border: '1px solid var(--tooltip-border)',
     borderRadius: '10px',
-    boxShadow: '0 12px 32px rgba(0, 0, 0, 0.7)',
+    boxShadow: 'var(--tooltip-shadow)',
     backdropFilter: 'blur(20px)',
     WebkitBackdropFilter: 'blur(20px)',
   };
@@ -2130,8 +2334,10 @@ function CalendarHoverTooltipCard({ tooltip }: { tooltip: CalendarTooltipState }
             <span className="text-[#8E8E93]">
               {trade.status === 'CLOSED' ? 'Realized P&L:' : 'Projected P&L:'}
             </span>
-            <span className={`font-semibold ${isPositive ? 'text-[#30D158]' : 'text-[#FF453A]'}`}>
-              {formatUsd(pnlUsd, true)}
+            <span
+              className={`font-semibold ${isPositive ? 'text-[#30D158]' : 'text-[#FF453A]'} ${getBlurClass(blurPnl, 'sm')}`}
+            >
+              {formatMoney(pnlUsd, trade.currency || baseCurrency, true)}
             </span>
           </div>
           <div className="flex items-center justify-between gap-3 border-t border-white/[0.07] pt-1 text-[11px]">
@@ -2146,7 +2352,8 @@ function CalendarHoverTooltipCard({ tooltip }: { tooltip: CalendarTooltipState }
   }
 
   if (tooltip.kind === 'execution') {
-    const { ticker, pin } = tooltip;
+    const { ticker, currency, pin } = tooltip;
+    const execCur = currency || baseCurrency;
     const isPartial = pin.execution.execution_type === 'PARTIAL_EXIT';
 
     return (
@@ -2172,7 +2379,7 @@ function CalendarHoverTooltipCard({ tooltip }: { tooltip: CalendarTooltipState }
           </div>
           <div className="flex items-center justify-between gap-4">
             <span className="text-[#8E8E93]">Price:</span>
-            <span className="text-[#F5F5F7]">${pin.execution.price.toFixed(2)}</span>
+            <span className="text-[#F5F5F7]">{formatPrice(pin.execution.price, execCur)}</span>
           </div>
           <div className="flex items-center justify-between gap-4">
             <span className="text-[#8E8E93]">Shares:</span>
@@ -2184,9 +2391,9 @@ function CalendarHoverTooltipCard({ tooltip }: { tooltip: CalendarTooltipState }
               <span
                 className={`font-semibold ${
                   pin.execution.realized_pnl_usd >= 0 ? 'text-[#30D158]' : 'text-[#FF453A]'
-                }`}
+                } ${getBlurClass(blurPnl, 'sm')}`}
               >
-                {formatUsd(pin.execution.realized_pnl_usd, true)}
+                {formatMoney(pin.execution.realized_pnl_usd, execCur, true)}
               </span>
             </div>
           )}
@@ -2216,7 +2423,13 @@ function CalendarHoverTooltipCard({ tooltip }: { tooltip: CalendarTooltipState }
                 : 'text-[#FF453A]'
             }`}
           >
-            {hasClosed ? formatUsd(month.realizedPnlUsd, true) : '—'}
+            {hasClosed ? (
+              <span className={getBlurClass(blurPnl, 'sm')}>
+                {formatMoney(month.realizedPnlUsd, baseCurrency, true)}
+              </span>
+            ) : (
+              '—'
+            )}
           </span>
         </div>
         <div className="flex items-center justify-between gap-4">
@@ -2230,6 +2443,7 @@ function CalendarHoverTooltipCard({ tooltip }: { tooltip: CalendarTooltipState }
 
 function TradeInspectorDrawer({
   trade,
+  baseCurrency,
   onClose,
   onEdit,
   onPartialExit,
@@ -2238,6 +2452,7 @@ function TradeInspectorDrawer({
   onPreviewChart,
 }: {
   trade: Trade;
+  baseCurrency: string;
   onClose: () => void;
   onEdit: () => void;
   onPartialExit: () => void;
@@ -2245,16 +2460,21 @@ function TradeInspectorDrawer({
   onCloseTrade: () => void;
   onPreviewChart: (path: string) => void;
 }) {
+  const { blurPnl } = usePrivacy();
+  const tradeCur = trade.currency || baseCurrency;
+  const isCrossCurrency = tradeCur !== baseCurrency;
   const isActive = trade.status !== 'CLOSED';
   const daysHeld = calcDaysHeld(trade.entry_date, trade.exit_date);
   const windowPct = Math.min(100, Math.round((daysHeld / 45) * 100));
   const unreal = calcUnrealizedPnl(trade);
   const displayPnl = isActive ? unreal.totalProjectedUsd : trade.realized_pnl_usd;
-  const displayPct = isActive ? unreal.pct : trade.realized_pnl_pct;
+  const displayPct = isActive
+    ? trade.status === 'PARTIAL' && trade.position_size_usd > 0
+      ? Number(((unreal.totalProjectedUsd / trade.position_size_usd) * 100).toFixed(2))
+      : unreal.pct
+    : trade.realized_pnl_pct;
 
-  const riskPerShare = Math.max(0.0001, Math.abs(trade.entry_price - trade.stop_loss_price));
-  const liveR = (trade.current_price - trade.entry_price) / riskPerShare;
-  const displayR = isActive ? liveR : trade.r_multiple;
+  const displayR = calcLiveR(trade);
 
   const hasEmaTrigger =
     isActive && (trade.ema10_under_2days || trade.ema21_failed_close || trade.ema50_hit_magnet);
@@ -2263,8 +2483,11 @@ function TradeInspectorDrawer({
 
   return (
     <div
-      className="fixed inset-0 z-[35] flex justify-end bg-black/55 backdrop-blur-[2px]"
+      className="fixed inset-x-0 bottom-0 top-[var(--titlebar-height,0px)] z-[35] flex justify-end bg-black/55 backdrop-blur-[2px]"
       onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Trade details for ${trade.ticker}`}
     >
       <aside
         className="glass-modal flex h-full w-full max-w-[440px] flex-col justify-between overflow-hidden"
@@ -2325,8 +2548,8 @@ function TradeInspectorDrawer({
             <div className="flex items-center gap-2 rounded-lg border border-[#E5B84B]/35 bg-[#E5B84B]/10 px-3 py-2 text-xs text-[#E5B84B]">
               <ShieldAlert className="h-4 w-4 shrink-0" />
               <span>
-                Price (${trade.current_price.toFixed(2)}) is at/below hard stop ($
-                {trade.stop_loss_price.toFixed(2)}).
+                Price ({formatPrice(trade.current_price, tradeCur)}) is at/below hard stop (
+                {formatPrice(trade.stop_loss_price, tradeCur)}).
               </span>
             </div>
           )}
@@ -2342,7 +2565,7 @@ function TradeInspectorDrawer({
                   displayPnl >= 0 ? 'text-[#30D158]' : 'text-[#FF453A]'
                 }`}
               >
-                {formatUsd(displayPnl, true)}
+                <span className={getBlurClass(blurPnl, 'md')}>{formatMoney(displayPnl, tradeCur, true)}</span>
               </div>
               <div
                 className={`text-[11px] ${
@@ -2359,11 +2582,15 @@ function TradeInspectorDrawer({
                 Entry → {isActive ? 'Current' : 'Exit'}
               </div>
               <div className="mt-0.5 text-sm font-semibold text-[#F5F5F7]">
-                ${trade.entry_price.toFixed(2)} → $
-                {(isActive ? trade.current_price : trade.exit_price ?? trade.current_price).toFixed(2)}
+                {formatPrice(trade.entry_price, tradeCur)} →{' '}
+                {formatPrice(isActive ? trade.current_price : trade.exit_price ?? trade.current_price, tradeCur)}
               </div>
               <div className="text-[11px] text-[#8E8E93]">
-                {formatUsd(trade.position_size_usd)} · Beta {trade.beta_1y.toFixed(2)}
+                {formatMoney(trade.position_size_usd, tradeCur, false, 0)}
+                {isCrossCurrency
+                  ? ` (≈ ${formatMoney(toBaseAmount(trade.position_size_usd, trade.fx_rate_to_base), baseCurrency, false, 0)})`
+                  : ''}{' '}
+                · Beta {trade.beta_1y.toFixed(2)}
               </div>
             </div>
           </div>
@@ -2459,7 +2686,7 @@ function TradeInspectorDrawer({
                   <span className="h-1.5 w-1.5 rounded-full bg-[#30D158]" />
                   {formatDateEu(trade.entry_date)} · Entry ({trade.shares.toFixed(1)} sh)
                 </span>
-                <span className="font-medium text-[#F5F5F7]">${trade.entry_price.toFixed(2)}</span>
+                <span className="font-medium text-[#F5F5F7]">{formatPrice(trade.entry_price, tradeCur)}</span>
               </div>
 
               {trade.executions.map((ex) => {
@@ -2476,14 +2703,14 @@ function TradeInspectorDrawer({
                       {ex.shares.toFixed(1)} sh)
                     </span>
                     <span className="font-medium text-[#F5F5F7]">
-                      ${ex.price.toFixed(2)}
+                      {formatPrice(ex.price, tradeCur)}
                       {ex.realized_pnl_usd !== 0 && (
                         <span
                           className={`ml-1.5 ${
                             ex.realized_pnl_usd >= 0 ? 'text-[#30D158]' : 'text-[#FF453A]'
-                          }`}
+                          } ${getBlurClass(blurPnl, 'sm')}`}
                         >
-                          {formatUsd(ex.realized_pnl_usd, true)}
+                          {formatMoney(ex.realized_pnl_usd, tradeCur, true)}
                         </span>
                       )}
                     </span>
@@ -2502,7 +2729,7 @@ function TradeInspectorDrawer({
                     {formatDateEu(trade.exit_date)} · Final Exit
                   </span>
                   <span className="font-medium text-[#F5F5F7]">
-                    ${(trade.exit_price ?? trade.current_price).toFixed(2)}
+                    {formatPrice(trade.exit_price ?? trade.current_price, tradeCur)}
                   </span>
                 </div>
               )}
@@ -2536,12 +2763,18 @@ function TradeInspectorDrawer({
               <div key={slot.label} className="space-y-1.5">
                 <div className="text-[11px] font-medium text-[#8E8E93]">{slot.label}</div>
                 {slot.path ? (
-                  <img
-                    src={slot.path}
-                    alt={slot.label}
+                  <button
+                    type="button"
                     onClick={() => onPreviewChart(slot.path!)}
-                    className="h-24 w-full cursor-pointer rounded-lg border border-white/10 object-cover transition-colors hover:border-white/30"
-                  />
+                    className="block h-24 w-full overflow-hidden rounded-lg border border-white/10 transition-colors hover:border-white/30 focus:outline-none focus:ring-1 focus:ring-white/40"
+                    aria-label={`Preview ${slot.label}`}
+                  >
+                    <img
+                      src={slot.path}
+                      alt={slot.label}
+                      className="h-full w-full object-cover"
+                    />
+                  </button>
                 ) : (
                   <div className="flex h-24 flex-col items-center justify-center rounded-lg border border-dashed border-white/10 bg-black/30 text-[11px] text-[#636366]">
                     <ImageIcon className="mb-1 h-4 w-4 opacity-50" />

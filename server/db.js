@@ -7,8 +7,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 export const ROOT_DIR = path.resolve(__dirname, '..');
 export const RUNTIME_DIR = path.join(ROOT_DIR, 'data');
-export const DATA_DIR = process.env.APEXSWING_DATA_DIR
-  ? path.resolve(process.env.APEXSWING_DATA_DIR)
+export const DATA_DIR = process.env.WTJ_DATA_DIR || process.env.APEXSWING_DATA_DIR
+  ? path.resolve(process.env.WTJ_DATA_DIR || process.env.APEXSWING_DATA_DIR)
   : RUNTIME_DIR;
 export const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 export const DB_PATH = path.join(DATA_DIR, 'journal.db');
@@ -30,10 +30,15 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS portfolio_config (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     total_capital REAL NOT NULL DEFAULT 50000,
+    base_currency TEXT NOT NULL DEFAULT 'USD',
     swing_target_pct REAL NOT NULL DEFAULT 55,
     etf_target_pct REAL NOT NULL DEFAULT 30,
     cash_target_pct REAL NOT NULL DEFAULT 15,
-    base_max_pos_pct REAL NOT NULL DEFAULT 20,
+    base_max_pos_pct REAL NOT NULL DEFAULT 60,
+    swing_risk_per_trade_pct REAL NOT NULL DEFAULT 3,
+    target_simultaneous_stocks INTEGER NOT NULL DEFAULT 4,
+    benchmark_ticker TEXT NOT NULL DEFAULT 'SPY',
+    max_open_risk_pct REAL NOT NULL DEFAULT 12,
     onboarding_completed INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
   );
@@ -42,6 +47,8 @@ db.exec(`
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ticker TEXT NOT NULL,
     name TEXT NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'USD',
+    fx_rate_to_base REAL NOT NULL DEFAULT 1,
     shares REAL NOT NULL DEFAULT 0,
     avg_cost REAL NOT NULL DEFAULT 0,
     value_usd REAL NOT NULL DEFAULT 0,
@@ -53,14 +60,19 @@ db.exec(`
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ticker TEXT NOT NULL,
     company_name TEXT DEFAULT '',
+    currency TEXT NOT NULL DEFAULT 'USD',
+    fx_rate_to_base REAL NOT NULL DEFAULT 1,
     sector TEXT NOT NULL,
     correlation_group TEXT DEFAULT '',
     status TEXT NOT NULL DEFAULT 'OPEN',
     timeframe TEXT NOT NULL DEFAULT '4H+1D',
     entry_date TEXT NOT NULL,
     entry_price REAL NOT NULL,
+    planned_entry_price REAL,
     current_price REAL NOT NULL,
     position_size_usd REAL NOT NULL,
+    fees_usd REAL NOT NULL DEFAULT 0,
+    fees_estimated INTEGER NOT NULL DEFAULT 0,
     shares REAL NOT NULL,
     remaining_shares REAL NOT NULL,
     market_cap_m REAL NOT NULL DEFAULT 0,
@@ -126,6 +138,7 @@ db.exec(`
     pct_of_position REAL,
     ema_level TEXT,
     realized_pnl_usd REAL NOT NULL DEFAULT 0,
+    fees_usd REAL NOT NULL DEFAULT 0,
     notes TEXT DEFAULT '',
     created_at TEXT NOT NULL
   );
@@ -134,6 +147,14 @@ db.exec(`
     month_key TEXT PRIMARY KEY,
     content TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS benchmark_prices (
+    ticker TEXT NOT NULL,
+    trade_date TEXT NOT NULL,
+    close REAL NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (ticker, trade_date)
   );
 `);
 
@@ -155,13 +176,73 @@ if (!tradeColumns.some((col) => col.name === 'ibkr_source')) {
 if (!tradeColumns.some((col) => col.name === 'ibkr_trade_ids')) {
   db.exec(`ALTER TABLE trades ADD COLUMN ibkr_trade_ids TEXT DEFAULT '';`);
 }
+if (!tradeColumns.some((col) => col.name === 'currency')) {
+  db.exec(`ALTER TABLE trades ADD COLUMN currency TEXT NOT NULL DEFAULT 'USD';`);
+}
+if (!tradeColumns.some((col) => col.name === 'fx_rate_to_base')) {
+  db.exec(`ALTER TABLE trades ADD COLUMN fx_rate_to_base REAL NOT NULL DEFAULT 1;`);
+}
+if (!tradeColumns.some((col) => col.name === 'fees_usd')) {
+  db.exec(`ALTER TABLE trades ADD COLUMN fees_usd REAL NOT NULL DEFAULT 0;`);
+}
+if (!tradeColumns.some((col) => col.name === 'fees_estimated')) {
+  db.exec(`ALTER TABLE trades ADD COLUMN fees_estimated INTEGER NOT NULL DEFAULT 0;`);
+}
+if (!tradeColumns.some((col) => col.name === 'planned_entry_price')) {
+  db.exec(`ALTER TABLE trades ADD COLUMN planned_entry_price REAL;`);
+}
 
-// Idempotent migration: add onboarding_completed to portfolio_config (existing users skip onboarding)
+const executionColumns = db.prepare('PRAGMA table_info(trade_executions)').all();
+if (!executionColumns.some((col) => col.name === 'fees_usd')) {
+  db.exec(`ALTER TABLE trade_executions ADD COLUMN fees_usd REAL NOT NULL DEFAULT 0;`);
+}
+
+const etfColumns = db.prepare('PRAGMA table_info(etf_holdings)').all();
+if (!etfColumns.some((col) => col.name === 'currency')) {
+  db.exec(`ALTER TABLE etf_holdings ADD COLUMN currency TEXT NOT NULL DEFAULT 'USD';`);
+}
+if (!etfColumns.some((col) => col.name === 'fx_rate_to_base')) {
+  db.exec(`ALTER TABLE etf_holdings ADD COLUMN fx_rate_to_base REAL NOT NULL DEFAULT 1;`);
+}
+
+// Idempotent migration: add onboarding_completed & multi-currency columns to portfolio_config
 const configColumns = db.prepare('PRAGMA table_info(portfolio_config)').all();
+if (!configColumns.some((col) => col.name === 'base_currency')) {
+  db.exec(`ALTER TABLE portfolio_config ADD COLUMN base_currency TEXT NOT NULL DEFAULT 'USD';`);
+}
 if (!configColumns.some((col) => col.name === 'onboarding_completed')) {
   db.exec(`
     ALTER TABLE portfolio_config ADD COLUMN onboarding_completed INTEGER NOT NULL DEFAULT 0;
     UPDATE portfolio_config SET onboarding_completed = 1 WHERE id = 1;
+  `);
+}
+if (!configColumns.some((col) => col.name === 'swing_risk_per_trade_pct')) {
+  db.exec(`
+    ALTER TABLE portfolio_config ADD COLUMN swing_risk_per_trade_pct REAL NOT NULL DEFAULT 3;
+  `);
+}
+if (!configColumns.some((col) => col.name === 'target_simultaneous_stocks')) {
+  db.exec(`
+    ALTER TABLE portfolio_config ADD COLUMN target_simultaneous_stocks INTEGER NOT NULL DEFAULT 4;
+  `);
+}
+if (!configColumns.some((col) => col.name === 'benchmark_ticker')) {
+  db.exec(`
+    ALTER TABLE portfolio_config ADD COLUMN benchmark_ticker TEXT NOT NULL DEFAULT 'SPY';
+  `);
+}
+if (!configColumns.some((col) => col.name === 'max_open_risk_pct')) {
+  db.exec(`
+    ALTER TABLE portfolio_config ADD COLUMN max_open_risk_pct REAL NOT NULL DEFAULT 12;
+  `);
+}
+
+// One-time migration: raise default base_max_pos_pct from 20% to 60% to support 3% swing pool risk sizing
+const userVersionRow = db.prepare('PRAGMA user_version').get();
+if (Number(userVersionRow?.user_version ?? 0) < 1) {
+  db.exec(`
+    UPDATE portfolio_config SET base_max_pos_pct = 60 WHERE id = 1 AND base_max_pos_pct = 20;
+    PRAGMA user_version = 1;
   `);
 }
 
@@ -186,6 +267,7 @@ export const TRADE_BOOL_FIELDS = [
   'team_checked',
   'is_demo',
   'ibkr_source',
+  'fees_estimated',
 ];
 
 export function mapTradeRow(row) {
@@ -194,6 +276,19 @@ export function mapTradeRow(row) {
   for (const field of TRADE_BOOL_FIELDS) {
     mapped[field] = fromSqlBool(row[field]);
   }
+  mapped.currency = String(row.currency || 'USD').trim().toUpperCase() || 'USD';
+  const fx = Number(row.fx_rate_to_base);
+  mapped.fx_rate_to_base = Number.isFinite(fx) && fx > 0 ? fx : 1;
+  const fees = Number(row.fees_usd);
+  mapped.fees_usd = Number.isFinite(fees) && fees > 0 ? Number(fees.toFixed(2)) : 0;
+  const planned = Number(row.planned_entry_price);
+  mapped.planned_entry_price =
+    row.planned_entry_price !== null &&
+    row.planned_entry_price !== undefined &&
+    Number.isFinite(planned) &&
+    planned > 0
+      ? planned
+      : null;
   return mapped;
 }
 
@@ -204,7 +299,11 @@ export function runInTransaction(fn) {
     db.exec('COMMIT');
     return result;
   } catch (err) {
-    db.exec('ROLLBACK');
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Ignore rollback error if transaction already rolled back
+    }
     throw err;
   }
 }

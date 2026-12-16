@@ -34,15 +34,26 @@ function migrateLegacyApexSwingData(targetDir) {
   if (fs.existsSync(targetDb) || !fs.existsSync(legacyDb)) return;
 
   try {
+    let checkpointed = false;
     try {
       const tmpDb = new DatabaseSync(legacyDb);
       tmpDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
       tmpDb.close();
+      checkpointed = true;
     } catch {
-      // Proceed with direct copy if checkpoint cannot run
+      // Proceed with direct copy (including WAL/SHM if present)
     }
 
     fs.copyFileSync(legacyDb, targetDb);
+    if (!checkpointed) {
+      for (const suffix of ['-wal', '-shm']) {
+        const srcWal = `${legacyDb}${suffix}`;
+        const dstWal = `${targetDb}${suffix}`;
+        if (fs.existsSync(srcWal) && !fs.existsSync(dstWal)) {
+          fs.copyFileSync(srcWal, dstWal);
+        }
+      }
+    }
 
     const legacyIbkr = path.join(legacyDir, 'ibkr-flex.json');
     const targetIbkr = path.join(targetDir, 'ibkr-flex.json');
@@ -77,7 +88,9 @@ function migrateLegacyApexSwingData(targetDir) {
 const { dir: DATA_DIR, isOverridden: IS_DATA_DIR_OVERRIDDEN } = resolveDataDir();
 process.env.APEXSWING_DATA_DIR = DATA_DIR;
 fs.mkdirSync(DATA_DIR, { recursive: true });
-if (!IS_DATA_DIR_OVERRIDDEN) {
+if (IS_DATA_DIR_OVERRIDDEN) {
+  app.setPath('userData', path.join(DATA_DIR, '.electron-userdata'));
+} else {
   migrateLegacyApexSwingData(DATA_DIR);
 }
 
@@ -85,10 +98,10 @@ let mainWindow = null;
 let serverHandle = null;
 let isQuitting = false;
 
-const gotLock = app.requestSingleInstanceLock();
+const gotLock = IS_DATA_DIR_OVERRIDDEN ? true : app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
-} else {
+} else if (!IS_DATA_DIR_OVERRIDDEN) {
   app.on('second-instance', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore();
@@ -97,18 +110,44 @@ if (!gotLock) {
   });
 }
 
-function createWindow(appUrl) {
-  const iconPath = path.join(ROOT_DIR, 'build', 'icon.ico');
+const TITLEBAR_OVERLAY_HEIGHT = 55;
+
+function getTitleBarOverlayOptions(theme = 'dark') {
+  if (theme === 'light') {
+    return {
+      color: '#00000000',
+      symbolColor: '#1D1D1F',
+      height: TITLEBAR_OVERLAY_HEIGHT,
+    };
+  }
+  return {
+    color: '#00000000',
+    symbolColor: '#F5F5F7',
+    height: TITLEBAR_OVERLAY_HEIGHT,
+  };
+}
+
+function createWindow(appUrl, { isDevInstance = false } = {}) {
+  const devIconPath = path.join(ROOT_DIR, 'build', 'dev-icon.ico');
+  const prodIconPath = path.join(ROOT_DIR, 'build', 'icon.ico');
+  const iconPath = isDevInstance && fs.existsSync(devIconPath) ? devIconPath : prodIconPath;
+  const baseTitle = isDevInstance
+    ? '[DEV] Wavy Trade Journal (WTJ)'
+    : 'Wavy Trade Journal (WTJ)';
 
   const win = new BrowserWindow({
     width: 1440,
     height: 920,
     minWidth: 1024,
     minHeight: 680,
-    title: 'Wavy Trade Journal (WTJ)',
+    title: baseTitle,
     backgroundColor: '#0A0A0C',
     show: false,
     autoHideMenuBar: true,
+    titleBarStyle: 'hidden',
+    ...(process.platform !== 'darwin'
+      ? { titleBarOverlay: getTitleBarOverlayOptions('dark') }
+      : {}),
     ...(fs.existsSync(iconPath) ? { icon: iconPath } : {}),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -118,24 +157,40 @@ function createWindow(appUrl) {
     },
   });
 
+  if (isDevInstance) {
+    win.on('page-title-updated', (event, pageTitle) => {
+      if (!pageTitle.startsWith('[DEV] ')) {
+        event.preventDefault();
+        win.setTitle(`[DEV] ${pageTitle}`);
+      }
+    });
+  }
+
   win.once('ready-to-show', () => {
     win.show();
   });
 
   const localOrigin = new URL(appUrl).origin;
+  const isSameLocalOrigin = (targetUrl) => {
+    try {
+      return new URL(targetUrl).origin === localOrigin;
+    } catch {
+      return false;
+    }
+  };
 
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith('http://') || url.startsWith('https://')) {
-      if (!url.startsWith(localOrigin)) {
-        shell.openExternal(url).catch(() => {});
-        return { action: 'deny' };
-      }
+    if (isSameLocalOrigin(url)) {
+      return { action: 'allow' };
     }
-    return { action: 'allow' };
+    if (url.startsWith('http://') || url.startsWith('https://')) {
+      shell.openExternal(url).catch(() => {});
+    }
+    return { action: 'deny' };
   });
 
   win.webContents.on('will-navigate', (event, url) => {
-    if (!url.startsWith(localOrigin)) {
+    if (!isSameLocalOrigin(url)) {
       event.preventDefault();
       if (url.startsWith('http://') || url.startsWith('https://')) {
         shell.openExternal(url).catch(() => {});
@@ -144,9 +199,17 @@ function createWindow(appUrl) {
   });
 
   if (!app.isPackaged) {
-    win.webContents.on('before-input-event', (_event, input) => {
-      if (input.key === 'F12' && input.type === 'keyDown') {
+    win.webContents.on('before-input-event', (event, input) => {
+      if (input.type !== 'keyDown') return;
+      if (input.key === 'F12') {
         win.webContents.toggleDevTools();
+      } else if (input.key === 'F5' || ((input.control || input.meta) && input.key.toLowerCase() === 'r')) {
+        event.preventDefault();
+        if (input.shift) {
+          win.webContents.reloadIgnoringCache();
+        } else {
+          win.webContents.reload();
+        }
       }
     });
   }
@@ -165,26 +228,49 @@ async function boot() {
   Menu.setApplicationMenu(null);
 
   const { setTokenCryptoProvider } = await import('../server/services/tokenCrypto.js');
-  if (safeStorage.isEncryptionAvailable()) {
+  if (await safeStorage.isAsyncEncryptionAvailable()) {
     setTokenCryptoProvider({
-      isAvailable: () => safeStorage.isEncryptionAvailable(),
+      isAvailable: () => safeStorage.isAsyncEncryptionAvailable(),
       backendName: process.platform === 'win32' ? 'Windows DPAPI' : 'OS Keyring',
-      encrypt: (plaintext) => safeStorage.encryptString(String(plaintext)).toString('base64'),
-      decrypt: (ciphertext) =>
-        safeStorage.decryptString(Buffer.from(String(ciphertext), 'base64')),
+      encrypt: async (plaintext) =>
+        (await safeStorage.encryptStringAsync(String(plaintext))).toString('base64'),
+      decrypt: async (ciphertext) =>
+        safeStorage.decryptStringAsync(Buffer.from(String(ciphertext), 'base64')),
     });
   }
 
   const { startServer } = await import('../server/index.js');
+  const listenPort =
+    IS_DATA_DIR_OVERRIDDEN && Number(process.env.WTJ_PORT) > 0
+      ? Number(process.env.WTJ_PORT)
+      : 0;
   serverHandle = await startServer({
     host: '127.0.0.1',
-    port: 0,
+    port: listenPort,
     writePidFile: false,
   });
 
   ipcMain.handle('app:get-version', () => app.getVersion());
+  ipcMain.handle('app:get-window-meta', () => ({
+    isDevInstance: !app.isPackaged && (Boolean(process.env.WTJ_DEV_URL) || IS_DATA_DIR_OVERRIDDEN),
+    platform: process.platform,
+  }));
+  ipcMain.on('window:set-titlebar-theme', (event, theme) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (win && !win.isDestroyed() && typeof win.setTitleBarOverlay === 'function') {
+      try {
+        win.setTitleBarOverlay(getTitleBarOverlayOptions(theme === 'light' ? 'light' : 'dark'));
+      } catch {
+        // Ignore on platforms where titleBarOverlay is unavailable
+      }
+    }
+  });
 
-  mainWindow = createWindow(serverHandle.url);
+  const devUrl = !app.isPackaged && process.env.WTJ_DEV_URL ? process.env.WTJ_DEV_URL : '';
+  const windowUrl = devUrl || serverHandle.url;
+  const isDevInstance = !app.isPackaged && (Boolean(devUrl) || IS_DATA_DIR_OVERRIDDEN);
+
+  mainWindow = createWindow(windowUrl, { isDevInstance });
   initUpdater({
     getMainWindow: () => mainWindow,
     rootDir: ROOT_DIR,
@@ -208,7 +294,10 @@ if (gotLock) {
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0 && serverHandle) {
-      mainWindow = createWindow(serverHandle.url);
+      const devUrl = !app.isPackaged && process.env.WTJ_DEV_URL ? process.env.WTJ_DEV_URL : '';
+      const windowUrl = devUrl || serverHandle.url;
+      const isDevInstance = !app.isPackaged && (Boolean(devUrl) || IS_DATA_DIR_OVERRIDDEN);
+      mainWindow = createWindow(windowUrl, { isDevInstance });
     }
   });
 

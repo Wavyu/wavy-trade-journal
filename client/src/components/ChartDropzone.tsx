@@ -1,6 +1,9 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ClipboardPaste, ImagePlus, Maximize2, Trash2, X } from 'lucide-react';
 import { api } from '../lib/api';
+
+const ALLOWED_IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif']);
+const MAX_UPLOAD_BYTES = 18 * 1024 * 1024; // ~24 MB base64 safely inside 25 MB server JSON limit
 
 interface ChartDropzoneProps {
   label: string;
@@ -16,8 +19,13 @@ export function ChartDropzone({ label, value, onChange, onPreview }: ChartDropzo
   const [error, setError] = useState<string | null>(null);
 
   const processFile = async (file: File) => {
-    if (!file.type.startsWith('image/')) {
-      setError('Please provide an image file (PNG, JPG, WEBP).');
+    if (uploading) return;
+    if (!ALLOWED_IMAGE_MIME.has(file.type.toLowerCase())) {
+      setError('Unsupported image format. Please use PNG, JPG, WEBP, or GIF.');
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setError('Image is too large (max 18 MB).');
       return;
     }
     setError(null);
@@ -39,8 +47,9 @@ export function ChartDropzone({ label, value, onChange, onPreview }: ChartDropzo
   };
 
   const handlePaste = async (e: React.ClipboardEvent<HTMLDivElement>) => {
+    if (uploading) return;
     const items = e.clipboardData?.items;
-    if (!items) return;
+    if (!items || items.length === 0) return;
     for (const item of Array.from(items)) {
       if (item.type.startsWith('image/')) {
         e.preventDefault();
@@ -49,11 +58,13 @@ export function ChartDropzone({ label, value, onChange, onPreview }: ChartDropzo
         return;
       }
     }
+    setError('Clipboard does not contain an image. Copy a screenshot first.');
   };
 
   const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDragOver(false);
+    if (uploading) return;
     const file = e.dataTransfer.files?.[0];
     if (file) await processFile(file);
   };
@@ -89,9 +100,13 @@ export function ChartDropzone({ label, value, onChange, onPreview }: ChartDropzo
         onPaste={handlePaste}
         onDragOver={(e) => {
           e.preventDefault();
-          setDragOver(true);
+          if (!uploading) setDragOver(true);
         }}
-        onDragLeave={() => setDragOver(false)}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+            setDragOver(false);
+          }
+        }}
         onDrop={handleDrop}
         className={`relative rounded-lg border border-dashed transition-colors outline-none focus:border-white/35 ${
           dragOver
@@ -102,11 +117,13 @@ export function ChartDropzone({ label, value, onChange, onPreview }: ChartDropzo
         <input
           ref={inputRef}
           type="file"
-          accept="image/*"
+          accept="image/png,image/jpeg,image/webp,image/gif"
           className="hidden"
+          disabled={uploading}
           onChange={(e) => {
             const file = e.target.files?.[0];
-            if (file) processFile(file);
+            e.target.value = '';
+            if (file) void processFile(file);
           }}
         />
 
@@ -116,17 +133,41 @@ export function ChartDropzone({ label, value, onChange, onPreview }: ChartDropzo
               src={value}
               alt={label}
               className="h-36 w-full cursor-pointer object-cover"
-              onClick={() => (onPreview ? onPreview(value) : inputRef.current?.click())}
+              title="Click to focus for Ctrl+V paste (use Zoom above to enlarge)"
             />
-            <div className="absolute inset-x-0 bottom-0 flex items-center justify-between bg-black/75 px-3 py-1.5 text-[11px] text-[#D4D4D8] backdrop-blur-md">
+            {uploading && (
+              <div className="absolute inset-0 flex items-center justify-center bg-black/65 text-xs font-medium text-[#F5F5F7] backdrop-blur-sm">
+                Saving screenshot...
+              </div>
+            )}
+            <div className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-black/75 px-3 py-1.5 text-[11px] text-[#D4D4D8] backdrop-blur-md">
               <span className="truncate">Click box &amp; press Ctrl+V to replace</span>
-              <button
-                type="button"
-                onClick={() => inputRef.current?.click()}
-                className="rounded-md border border-white/15 bg-white/10 px-2 py-0.5 text-[11px] font-medium hover:bg-white/20"
-              >
-                Replace
-              </button>
+              <div className="flex items-center gap-1.5">
+                {onPreview && (
+                  <button
+                    type="button"
+                    disabled={uploading}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onPreview(value);
+                    }}
+                    className="rounded-md border border-white/15 bg-white/10 px-2 py-0.5 text-[11px] font-medium hover:bg-white/20 disabled:opacity-50"
+                  >
+                    Preview
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={uploading}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    inputRef.current?.click();
+                  }}
+                  className="rounded-md border border-white/15 bg-white/10 px-2 py-0.5 text-[11px] font-medium hover:bg-white/20 disabled:opacity-50"
+                >
+                  Replace
+                </button>
+              </div>
             </div>
           </div>
         ) : (
@@ -157,11 +198,26 @@ export function ChartDropzone({ label, value, onChange, onPreview }: ChartDropzo
 }
 
 export function ChartLightbox({ src, onClose }: { src: string | null; onClose: () => void }) {
+  useEffect(() => {
+    if (!src) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [src, onClose]);
+
   if (!src) return null;
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-md"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 px-4 pb-4 pt-[calc(1rem+var(--titlebar-height,0px))] backdrop-blur-md"
       onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Chart preview"
     >
       <div
         className="glass-modal relative max-h-[92vh] max-w-[92vw] overflow-hidden rounded-xl p-2"

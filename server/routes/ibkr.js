@@ -3,7 +3,7 @@ import { Router } from 'express';
 import { DATA_DIR, db, IBKR_CONFIG_PATH, IS_EXTERNAL_DATA_DIR } from '../db.js';
 import { fetchFlexStatement, parseFlexXml, reconcileFlexData } from '../services/ibkrFlex.js';
 import {
-  decryptToken,
+  decryptTokenWithMeta,
   encryptToken,
   getEncryptionBackend,
   isEncryptionAvailable,
@@ -11,7 +11,7 @@ import {
 
 const router = Router();
 
-function readRawConfig() {
+async function readRawConfig() {
   if (!fs.existsSync(IBKR_CONFIG_PATH)) {
     return null;
   }
@@ -20,9 +20,24 @@ function readRawConfig() {
     if (!raw || typeof raw !== 'object') return null;
 
     if (raw.tokenEncrypted) {
-      if (isEncryptionAvailable()) {
+      if (await isEncryptionAvailable()) {
         try {
-          const decrypted = decryptToken(raw.tokenEncrypted);
+          const { plaintext: decrypted, shouldReEncrypt } = await decryptTokenWithMeta(
+            raw.tokenEncrypted
+          );
+          if (shouldReEncrypt) {
+            try {
+              const rotated = {
+                ...raw,
+                tokenEncrypted: await encryptToken(decrypted),
+                encryptionVersion: 1,
+              };
+              fs.writeFileSync(IBKR_CONFIG_PATH, JSON.stringify(rotated, null, 2), 'utf8');
+              return { ...rotated, token: decrypted, tokenDecryptFailed: false };
+            } catch {
+              // Non-fatal: return decrypted token even if key-rotation persistence fails
+            }
+          }
           return { ...raw, token: decrypted, tokenDecryptFailed: false };
         } catch {
           return { ...raw, token: '', tokenDecryptFailed: true };
@@ -32,10 +47,10 @@ function readRawConfig() {
     }
 
     // Automatic migration: encrypt legacy plaintext token in place when OS crypto is available
-    if (raw.token && isEncryptionAvailable()) {
+    if (raw.token && (await isEncryptionAvailable())) {
       const migrated = {
         ...raw,
-        tokenEncrypted: encryptToken(raw.token),
+        tokenEncrypted: await encryptToken(raw.token),
         encryptionVersion: 1,
       };
       delete migrated.token;
@@ -49,12 +64,12 @@ function readRawConfig() {
   }
 }
 
-function writeRawConfig(cfg) {
+async function writeRawConfig(cfg) {
   const { token, tokenDecryptFailed: _ignored, ...rest } = cfg || {};
-  if (token && isEncryptionAvailable()) {
+  if (token && (await isEncryptionAvailable())) {
     const payload = {
       ...rest,
-      tokenEncrypted: encryptToken(token),
+      tokenEncrypted: await encryptToken(token),
       encryptionVersion: 1,
     };
     fs.writeFileSync(IBKR_CONFIG_PATH, JSON.stringify(payload, null, 2), 'utf8');
@@ -74,25 +89,20 @@ function maskToken(token) {
 }
 
 function normalizeEtfTickers(list) {
-  if (!Array.isArray(list)) {
-    return String(list || '')
-      .split(',')
-      .map((s) => s.trim().toUpperCase())
-      .filter(Boolean);
-  }
+  const raw = Array.isArray(list) ? list : String(list || '').split(',');
   return Array.from(
-    new Set(list.map((s) => String(s || '').trim().toUpperCase()).filter(Boolean))
+    new Set(raw.map((s) => String(s || '').trim().toUpperCase()).filter(Boolean))
   );
 }
 
-function buildPublicStatus(raw) {
+async function buildPublicStatus(raw) {
   const existingEtfs = db
     .prepare('SELECT ticker FROM etf_holdings ORDER BY ticker ASC')
     .all()
     .map((r) => String(r.ticker).toUpperCase());
 
-  const encryptionAvailable = isEncryptionAvailable();
-  const encryptionBackend = getEncryptionBackend();
+  const encryptionAvailable = await isEncryptionAvailable();
+  const encryptionBackend = await getEncryptionBackend();
 
   if (!raw || (!raw.token && !raw.tokenEncrypted) || !raw.queryId) {
     return {
@@ -131,12 +141,12 @@ function buildPublicStatus(raw) {
   };
 }
 
-router.get('/config', (_req, res) => {
-  res.json(buildPublicStatus(readRawConfig()));
+router.get('/config', async (_req, res) => {
+  res.json(await buildPublicStatus(await readRawConfig()));
 });
 
-router.put('/config', (req, res) => {
-  const prev = readRawConfig() || {};
+router.put('/config', async (req, res) => {
+  const prev = (await readRawConfig()) || {};
   const b = req.body || {};
 
   const nextToken = String(b.token || '').trim() || String(prev.token || '').trim();
@@ -157,20 +167,20 @@ router.put('/config', (req, res) => {
     lastSyncSummary: prev.lastSyncSummary || null,
   };
 
-  const savedConfig = writeRawConfig(nextConfig);
-  res.json(buildPublicStatus(savedConfig));
+  const savedConfig = await writeRawConfig(nextConfig);
+  res.json(await buildPublicStatus(savedConfig));
 });
 
-router.delete('/config', (_req, res) => {
+router.delete('/config', async (_req, res) => {
   if (fs.existsSync(IBKR_CONFIG_PATH)) {
     fs.unlinkSync(IBKR_CONFIG_PATH);
   }
-  res.json(buildPublicStatus(null));
+  res.json(await buildPublicStatus(null));
 });
 
 router.post('/sync', async (req, res) => {
   const b = req.body || {};
-  const saved = readRawConfig();
+  const saved = await readRawConfig();
 
   const token = String(b.token || '').trim() || String(saved?.token || '').trim();
   const queryId = String(b.queryId || '').trim() || String(saved?.queryId || '').trim();
@@ -204,20 +214,22 @@ router.post('/sync', async (req, res) => {
           closedCount: result.closedSwings.length,
         },
       };
-      writeRawConfig(updated);
+      await writeRawConfig(updated);
     }
 
     res.json(result);
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'IBKR Flex sync failed' });
+    const msg = err instanceof Error ? err.message : 'IBKR Flex sync failed';
+    const isClientErr = /invalid|required|xml/i.test(msg);
+    res.status(isClientErr ? 400 : 502).json({ error: msg });
   }
 });
 
-router.post('/import-xml', (req, res) => {
+router.post('/import-xml', async (req, res) => {
   const b = req.body || {};
   const xml = String(b.xml || '');
   const dryRun = Boolean(b.dryRun);
-  const saved = readRawConfig();
+  const saved = await readRawConfig();
 
   if (!xml.trim()) {
     return res.status(400).json({ error: 'Flex XML content is required' });
@@ -246,7 +258,7 @@ router.post('/import-xml', (req, res) => {
           closedCount: result.closedSwings.length,
         },
       };
-      writeRawConfig(updated);
+      await writeRawConfig(updated);
     }
 
     res.json(result);

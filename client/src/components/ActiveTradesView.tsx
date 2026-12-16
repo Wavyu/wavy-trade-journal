@@ -13,17 +13,25 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { getBlurClass, usePrivacy } from '../lib/privacy';
 import {
   calcDaysHeld,
   calcDistancePct,
+  calcLiveR,
   calcUnrealizedPnl,
+  formatMoney,
   formatPct,
-  formatUsd,
+  formatPrice,
+  getCurrencyShortLabel,
+  toBaseAmount,
 } from '../lib/strategy';
-import { ENTRY_LINE_LABELS, type Trade } from '../types/trading';
+import { ENTRY_LINE_LABELS, type PortfolioSummary, type Trade } from '../types/trading';
 
 interface ActiveTradesViewProps {
   trades: Trade[];
+  portfolio?: PortfolioSummary | null;
+  showExamples?: boolean;
+  onToggleExamples?: () => void;
   onRefresh: () => Promise<void>;
   onNewTrade: () => void;
   onEditTrade: (trade: Trade) => void;
@@ -35,6 +43,7 @@ interface ActiveTradesViewProps {
 
 function ActiveTradeCard({
   trade,
+  baseCurrency,
   onRefresh,
   onEditTrade,
   onPartialExit,
@@ -43,6 +52,7 @@ function ActiveTradeCard({
   onPreviewChart,
 }: {
   trade: Trade;
+  baseCurrency: string;
   onRefresh: () => Promise<void>;
   onEditTrade: (trade: Trade) => void;
   onPartialExit: (trade: Trade) => void;
@@ -50,8 +60,14 @@ function ActiveTradeCard({
   onCloseTrade: (trade: Trade) => void;
   onPreviewChart: (path: string) => void;
 }) {
+  const { blurPnl } = usePrivacy();
+  const tradeCur = trade.currency || baseCurrency;
+  const tradeCurLabel = getCurrencyShortLabel(tradeCur);
+  const isCrossCurrency = tradeCur !== baseCurrency;
   const [priceInput, setPriceInput] = useState(String(trade.current_price));
   const [savingPrice, setSavingPrice] = useState(false);
+  const [togglingEma, setTogglingEma] = useState(false);
+  const [cardError, setCardError] = useState<string | null>(null);
 
   useEffect(() => {
     setPriceInput(String(trade.current_price));
@@ -60,20 +76,28 @@ function ActiveTradeCard({
   const daysHeld = calcDaysHeld(trade.entry_date);
   const windowPct = Math.min(100, Math.round((daysHeld / 45) * 100));
   const pnl = calcUnrealizedPnl(trade);
-  const riskPerShare = Math.max(0.0001, Math.abs(trade.entry_price - trade.stop_loss_price));
-  const liveR = (trade.current_price - trade.entry_price) / riskPerShare;
+  const liveR = calcLiveR(trade);
 
   const hasEmaTrigger = trade.ema10_under_2days || trade.ema21_failed_close || trade.ema50_hit_magnet;
   const hitStop = trade.current_price <= trade.stop_loss_price;
   const lineMeta = ENTRY_LINE_LABELS[trade.entry_line_type];
 
   const saveCurrentPrice = async () => {
+    if (savingPrice) return;
     const num = Number(priceInput);
-    if (!Number.isFinite(num) || num <= 0 || num === trade.current_price) return;
+    if (!Number.isFinite(num) || num <= 0) {
+      setPriceInput(String(trade.current_price));
+      return;
+    }
+    if (num === trade.current_price) return;
     setSavingPrice(true);
+    setCardError(null);
     try {
       await api.updateTrade(trade.id, { current_price: num });
       await onRefresh();
+    } catch (err) {
+      setPriceInput(String(trade.current_price));
+      setCardError(err instanceof Error ? err.message : 'Failed to update price');
     } finally {
       setSavingPrice(false);
     }
@@ -83,14 +107,27 @@ function ActiveTradeCard({
     field: 'ema10_under_2days' | 'ema21_failed_close' | 'ema50_hit_magnet',
     nextVal: boolean
   ) => {
-    await api.updateTrade(trade.id, { [field]: nextVal });
-    await onRefresh();
+    if (togglingEma) return;
+    setTogglingEma(true);
+    setCardError(null);
+    try {
+      await api.updateTrade(trade.id, { [field]: nextVal });
+      await onRefresh();
+    } catch (err) {
+      setCardError(err instanceof Error ? err.message : 'Failed to update EMA rule');
+    } finally {
+      setTogglingEma(false);
+    }
   };
 
   const pocDist = calcDistancePct(trade.current_price, trade.vrvp_poc_price);
   const safeDist = calcDistancePct(trade.current_price, trade.tp_safe_price);
   const maxDist = calcDistancePct(trade.current_price, trade.tp_max_price);
   const stopDist = calcDistancePct(trade.current_price, trade.stop_loss_price);
+  const stopLossPct =
+    trade.entry_price > 0 && trade.stop_loss_price > 0
+      ? Number((((trade.entry_price - trade.stop_loss_price) / trade.entry_price) * 100).toFixed(1))
+      : 5;
 
   return (
     <article
@@ -119,12 +156,30 @@ function ActiveTradeCard({
         </div>
       )}
 
+      {cardError && (
+        <div className="mb-3 flex items-center justify-between gap-2 rounded-lg border border-[#FF453A]/35 bg-[#FF453A]/10 px-3 py-1.5 text-[11px] text-[#FF6961]">
+          <span>{cardError}</span>
+          <button
+            type="button"
+            onClick={() => setCardError(null)}
+            className="text-[10px] underline hover:text-white"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {hitStop && (
         <div className="mb-3.5 flex items-center gap-2 rounded-lg border border-[#E5B84B]/35 bg-[#E5B84B]/10 px-3.5 py-2 text-xs text-[#E5B84B]">
           <ShieldAlert className="h-4 w-4 shrink-0" />
           <span>
-            Price (${trade.current_price}) is at/below hard -5% stop (${trade.stop_loss_price}). Check for a lower LTF
-            catch line{trade.secondary_ltf_stop_price ? ` ($${trade.secondary_ltf_stop_price})` : ''} or exit per -5% rule.
+            Price ({formatPrice(trade.current_price, tradeCur)}) is at/below{' '}
+            {stopLossPct >= 0
+              ? `hard -${stopLossPct}% stop`
+              : `trailing +${Math.abs(stopLossPct)}% stop`}{' '}
+            ({formatPrice(trade.stop_loss_price, tradeCur)}). Check for a
+            lower LTF catch line{trade.secondary_ltf_stop_price ? ` (${formatPrice(trade.secondary_ltf_stop_price, tradeCur)})` : ''} or exit
+            per stop rule.
           </span>
         </div>
       )}
@@ -134,6 +189,14 @@ function ActiveTradeCard({
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-lg font-semibold tracking-tight text-[#F5F5F7]">{trade.ticker}</h3>
+            {isCrossCurrency && (
+              <span
+                className="rounded-md border border-white/[0.12] bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-medium text-[#D4D4D8]"
+                title={`Traded in ${tradeCur} (1 ${tradeCur} = ${trade.fx_rate_to_base.toFixed(4)} ${baseCurrency})`}
+              >
+                {tradeCur}
+              </span>
+            )}
             <span className="rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[11px] font-medium text-[#A1A1AA]">
               {lineMeta.short}
             </span>
@@ -161,7 +224,7 @@ function ActiveTradeCard({
         {/* Live P&L + Inline Current Price */}
         <div className="flex flex-wrap items-center gap-4">
           <div className="text-right">
-            <label className="block text-[11px] text-[#8E8E93]">Current Price ($)</label>
+            <label className="block text-[11px] text-[#8E8E93]">Current Price ({tradeCurLabel})</label>
             <div className="mt-1 flex items-center gap-1">
               <input
                 type="number"
@@ -181,16 +244,30 @@ function ActiveTradeCard({
           <div className="text-right tabular-nums">
             <div className="text-[11px] text-[#8E8E93]">Unrealized P&amp;L</div>
             <div className={`text-base font-semibold ${pnl.usd >= 0 ? 'text-[#30D158]' : 'text-[#FF453A]'}`}>
-              {formatUsd(pnl.usd, true)}{' '}
+              <span className={getBlurClass(blurPnl, 'md')}>{formatMoney(pnl.usd, tradeCur, true)}</span>{' '}
               <span className="text-xs font-medium">({formatPct(pnl.pct, true)})</span>
             </div>
             <div className="text-[11px] text-[#8E8E93]">
               {liveR >= 0 ? `+${liveR.toFixed(2)}R` : `${liveR.toFixed(2)}R`} ·{' '}
-              {(trade.remaining_shares * trade.entry_price).toLocaleString('en-US', {
-                style: 'currency',
-                currency: 'USD',
-                maximumFractionDigits: 0,
-              })}{' '}
+              {formatMoney(trade.remaining_shares * trade.entry_price, tradeCur, false, 0)}
+              {(trade.fees_usd ?? 0) > 0 && (
+                <span
+                  className="ml-0.5 text-[10px] text-[#C8A86B]/80"
+                  title={
+                    trade.fees_estimated
+                      ? 'Estimated IBKR commission — IBKR Flex sync will override with actual fee'
+                      : 'Recorded commission / fees'
+                  }
+                >
+                  (+{Number(trade.fees_usd).toFixed(2)})
+                </span>
+              )}
+              {isCrossCurrency && (
+                <span>
+                  {' '}
+                  (≈ {formatMoney(toBaseAmount(trade.remaining_shares * trade.entry_price, trade.fx_rate_to_base), baseCurrency, false, 0)})
+                </span>
+              )}{' '}
               {trade.is_demo ? '(demo)' : 'deployed'}
             </div>
           </div>
@@ -233,33 +310,37 @@ function ActiveTradeCard({
       {/* Price Ladder: Hard Stop -> Entry -> VRVP POC -> Indicative TP Safe -> Indicative TP Max */}
       <div className="mt-3 grid grid-cols-2 gap-2 text-xs tabular-nums sm:grid-cols-5">
         <div className="glass-subcard rounded-lg px-3 py-2">
-          <div className="text-[11px] text-[#8E8E93]">Hard Stop (-5%)</div>
-          <div className="mt-0.5 font-semibold text-[#F5F5F7]">${trade.stop_loss_price.toFixed(2)}</div>
+          <div className="text-[11px] text-[#8E8E93]">
+            {stopLossPct >= 0
+              ? `Hard Stop (-${stopLossPct}%)`
+              : `Trail Stop (+${Math.abs(stopLossPct)}%)`}
+          </div>
+          <div className="mt-0.5 font-semibold text-[#F5F5F7]">{formatPrice(trade.stop_loss_price, tradeCur)}</div>
           <div className="text-[11px] text-[#FF453A]">{stopDist !== null ? formatPct(stopDist, true) : '—'}</div>
         </div>
         <div className="glass-subcard rounded-lg px-3 py-2">
           <div className="text-[11px] text-[#8E8E93]">Avg Entry</div>
-          <div className="mt-0.5 font-semibold text-[#F5F5F7]">${trade.entry_price.toFixed(2)}</div>
+          <div className="mt-0.5 font-semibold text-[#F5F5F7]">{formatPrice(trade.entry_price, tradeCur)}</div>
           <div className="text-[11px] text-[#636366]">{trade.remaining_shares.toFixed(1)} sh left</div>
         </div>
         <div className="glass-subcard rounded-lg px-3 py-2">
           <div className="text-[11px] text-[#8E8E93]">VRVP POC</div>
           <div className="mt-0.5 font-semibold text-[#F5F5F7]">
-            {trade.vrvp_poc_price ? `$${trade.vrvp_poc_price.toFixed(2)}` : '—'}
+            {trade.vrvp_poc_price ? formatPrice(trade.vrvp_poc_price, tradeCur) : '—'}
           </div>
           <div className="text-[11px] text-[#A1A1AA]">{pocDist !== null ? formatPct(pocDist, true) : 'Not set'}</div>
         </div>
         <div className="glass-subcard rounded-lg px-3 py-2">
           <div className="text-[11px] text-[#8E8E93]">Ind. TP Safe</div>
           <div className="mt-0.5 font-semibold text-[#F5F5F7]">
-            {trade.tp_safe_price ? `$${trade.tp_safe_price.toFixed(2)}` : '—'}
+            {trade.tp_safe_price ? formatPrice(trade.tp_safe_price, tradeCur) : '—'}
           </div>
           <div className="text-[11px] text-[#30D158]">{safeDist !== null ? formatPct(safeDist, true) : 'Upside ref'}</div>
         </div>
         <div className="glass-subcard rounded-lg px-3 py-2">
           <div className="text-[11px] text-[#8E8E93]">Ind. TP Max</div>
           <div className="mt-0.5 font-semibold text-[#F5F5F7]">
-            {trade.tp_max_price ? `$${trade.tp_max_price.toFixed(2)}` : '—'}
+            {trade.tp_max_price ? formatPrice(trade.tp_max_price, tradeCur) : '—'}
           </div>
           <div className="text-[11px] text-[#30D158]">{maxDist !== null ? formatPct(maxDist, true) : 'Max ref'}</div>
         </div>
@@ -277,8 +358,9 @@ function ActiveTradeCard({
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
           <button
             type="button"
-            onClick={() => toggleEmaRule('ema10_under_2days', !trade.ema10_under_2days)}
-            className={`flex items-center justify-between rounded-lg border px-2.5 py-2 text-left text-[11px] font-medium transition-colors ${
+            disabled={togglingEma}
+            onClick={() => void toggleEmaRule('ema10_under_2days', !trade.ema10_under_2days)}
+            className={`flex items-center justify-between rounded-lg border px-2.5 py-2 text-left text-[11px] font-medium transition-colors disabled:opacity-60 ${
               trade.ema10_under_2days
                 ? 'border-[#FF453A]/50 bg-[#FF453A]/12 text-[#F5F5F7]'
                 : 'border-white/[0.08] bg-white/[0.025] text-[#A1A1AA] hover:border-white/20 hover:text-[#F5F5F7]'
@@ -292,8 +374,9 @@ function ActiveTradeCard({
 
           <button
             type="button"
-            onClick={() => toggleEmaRule('ema21_failed_close', !trade.ema21_failed_close)}
-            className={`flex items-center justify-between rounded-lg border px-2.5 py-2 text-left text-[11px] font-medium transition-colors ${
+            disabled={togglingEma}
+            onClick={() => void toggleEmaRule('ema21_failed_close', !trade.ema21_failed_close)}
+            className={`flex items-center justify-between rounded-lg border px-2.5 py-2 text-left text-[11px] font-medium transition-colors disabled:opacity-60 ${
               trade.ema21_failed_close
                 ? 'border-[#FF453A]/50 bg-[#FF453A]/12 text-[#F5F5F7]'
                 : 'border-white/[0.08] bg-white/[0.025] text-[#A1A1AA] hover:border-white/20 hover:text-[#F5F5F7]'
@@ -307,8 +390,9 @@ function ActiveTradeCard({
 
           <button
             type="button"
-            onClick={() => toggleEmaRule('ema50_hit_magnet', !trade.ema50_hit_magnet)}
-            className={`flex items-center justify-between rounded-lg border px-2.5 py-2 text-left text-[11px] font-medium transition-colors ${
+            disabled={togglingEma}
+            onClick={() => void toggleEmaRule('ema50_hit_magnet', !trade.ema50_hit_magnet)}
+            className={`flex items-center justify-between rounded-lg border px-2.5 py-2 text-left text-[11px] font-medium transition-colors disabled:opacity-60 ${
               trade.ema50_hit_magnet
                 ? 'border-[#FF453A]/50 bg-[#FF453A]/12 text-[#F5F5F7]'
                 : 'border-white/[0.08] bg-white/[0.025] text-[#A1A1AA] hover:border-white/20 hover:text-[#F5F5F7]'
@@ -325,8 +409,15 @@ function ActiveTradeCard({
       {/* Executions / Partial Realized Note */}
       {trade.executions.length > 0 && (
         <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] text-[#A1A1AA]">
-          <span className="font-medium text-[#30D158]">
-            Realized Partial: {formatUsd(trade.realized_pnl_usd, true)}
+          <span
+            className={`font-medium ${
+              trade.realized_pnl_usd >= 0 ? 'text-[#30D158]' : 'text-[#FF453A]'
+            }`}
+          >
+            Realized Partial:{' '}
+            <span className={getBlurClass(blurPnl, 'sm')}>
+              {formatMoney(trade.realized_pnl_usd, tradeCur, true)}
+            </span>
           </span>
           <span className="text-[#636366]">·</span>
           {trade.executions.map((ex) => (
@@ -335,8 +426,8 @@ function ActiveTradeCard({
               className="rounded-md border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 text-[11px]"
             >
               {ex.execution_type === 'PARTIAL_EXIT'
-                ? `Scaled ${ex.pct_of_position}% @ $${ex.price}`
-                : `Rebuy ${ex.ema_level} @ $${ex.price}`}
+                ? `Scaled ${ex.pct_of_position}% @ ${formatPrice(ex.price, tradeCur)}`
+                : `Rebuy ${ex.ema_level} @ ${formatPrice(ex.price, tradeCur)}`}
             </span>
           ))}
         </div>
@@ -395,6 +486,9 @@ function ActiveTradeCard({
 
 export function ActiveTradesView({
   trades,
+  portfolio,
+  showExamples: controlledShowExamples,
+  onToggleExamples,
   onRefresh,
   onNewTrade,
   onEditTrade,
@@ -403,7 +497,10 @@ export function ActiveTradesView({
   onCloseTrade,
   onPreviewChart,
 }: ActiveTradesViewProps) {
-  const [showExamples, setShowExamples] = useState(true);
+  const baseCurrency = portfolio?.metrics.baseCurrency || portfolio?.config.base_currency || 'USD';
+  const [localShowExamples, setLocalShowExamples] = useState(false);
+  const showExamples = controlledShowExamples ?? localShowExamples;
+  const toggleShowExamples = onToggleExamples ?? (() => setLocalShowExamples((v) => !v));
   const [refreshingPrices, setRefreshingPrices] = useState(false);
   const [refreshStatus, setRefreshStatus] = useState<string | null>(null);
   const allActiveTrades = trades.filter((t) => t.status === 'OPEN' || t.status === 'PARTIAL');
@@ -490,7 +587,7 @@ export function ActiveTradesView({
               <div>
                 <h3 className="text-sm font-semibold text-[#F5F5F7]">No Active Real Swing Positions</h3>
                 <p className="mt-0.5 text-xs text-[#8E8E93]">
-                  Your 55% swing pool is 100% available. Example trades below are purely demonstrative and do not affect portfolio value.
+                  Your {portfolio?.metrics.swingTargetPct ?? 55}% swing pool is 100% available. Example trades below are purely demonstrative and do not affect portfolio value.
                 </p>
               </div>
             </div>
@@ -508,6 +605,7 @@ export function ActiveTradesView({
               <ActiveTradeCard
                 key={trade.id}
                 trade={trade}
+                baseCurrency={baseCurrency}
                 onRefresh={onRefresh}
                 onEditTrade={onEditTrade}
                 onPartialExit={onPartialExit}
@@ -533,7 +631,7 @@ export function ActiveTradesView({
             </div>
             <button
               type="button"
-              onClick={() => setShowExamples((v) => !v)}
+              onClick={toggleShowExamples}
               className="btn-pro-ghost px-3 py-1.5 text-xs"
             >
               {showExamples ? 'Hide Examples' : 'Show Examples'}
@@ -546,6 +644,7 @@ export function ActiveTradesView({
                 <ActiveTradeCard
                   key={trade.id}
                   trade={trade}
+                  baseCurrency={baseCurrency}
                   onRefresh={onRefresh}
                   onEditTrade={onEditTrade}
                   onPartialExit={onPartialExit}

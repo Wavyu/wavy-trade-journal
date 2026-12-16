@@ -40,8 +40,30 @@ function buildIcoFromPngs(entries) {
   return Buffer.concat([header, ...dirBuffers, ...dataBuffers]);
 }
 
+const isDevVariant = process.argv.includes('--dev');
+const outBaseName = isDevVariant ? 'dev-icon' : 'icon';
+
+const palette = isDevVariant
+  ? {
+      bgTop: '255, 36, 26, 54',      // Deep Indigo-Plum (#241A36)
+      bgBottom: '255, 13, 10, 20',   // Deep Void Indigo (#0D0A14)
+      border: '215, 255, 159, 10',   // Vibrant Amber (#FF9F0A)
+      accent: '255, 255, 159, 10',   // Vibrant Amber (#FF9F0A)
+      textShiftY: -34.0,
+      showDevPill: true,
+    }
+  : {
+      bgTop: '255, 28, 29, 36',      // Obsidian (#1C1D24)
+      bgBottom: '255, 10, 10, 13',   // Near-black (#0A0A0D)
+      border: '145, 48, 209, 88',    // Emerald (#30D158)
+      accent: '255, 48, 209, 88',    // Emerald (#30D158)
+      textShiftY: -2.0,
+      showDevPill: false,
+    };
+
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wtj-icon-'));
 const masterPngPath = path.join(tmpDir, 'master-512.png');
+const psSingleQuote = (str) => `'${String(str).replace(/'/g, "''")}'`;
 
 const psScript = `
 Add-Type -AssemblyName System.Drawing
@@ -70,12 +92,12 @@ $box = $S - ($pad * 2.0)
 $rad = 108.0
 $rectPath = New-RoundedRectPath $pad $pad $box $box $rad
 
-# Obsidian vertical gradient fill (#1A1B22 -> #0A0A0D)
+# Vertical gradient fill
 $bgRect = New-Object System.Drawing.RectangleF($pad, $pad, $box, $box)
 $bgBrush = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
   $bgRect,
-  [System.Drawing.Color]::FromArgb(255, 28, 29, 36),
-  [System.Drawing.Color]::FromArgb(255, 10, 10, 13),
+  [System.Drawing.Color]::FromArgb(${palette.bgTop}),
+  [System.Drawing.Color]::FromArgb(${palette.bgBottom}),
   [System.Drawing.Drawing2D.LinearGradientMode]::Vertical
 )
 $g.FillPath($bgBrush, $rectPath)
@@ -85,25 +107,25 @@ $g.SetClip($rectPath)
 $sheenRect = New-Object System.Drawing.RectangleF($pad, $pad, $box, $box * 0.42)
 $sheenBrush = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
   $sheenRect,
-  [System.Drawing.Color]::FromArgb(30, 255, 255, 255),
+  [System.Drawing.Color]::FromArgb(34, 255, 255, 255),
   [System.Drawing.Color]::FromArgb(0, 255, 255, 255),
   [System.Drawing.Drawing2D.LinearGradientMode]::Vertical
 )
 $g.FillRectangle($sheenBrush, $sheenRect)
 $g.ResetClip()
 
-# Emerald border matching the journal's WTJ badge (border-[#30D158]/30 enhanced for icon clarity)
-$borderPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(145, 48, 209, 88), 8.0)
+# Accent border
+$borderPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(${palette.border}), 10.0)
 $g.DrawPath($borderPen, $rectPath)
 
 # Subtle inner top highlight line
-$innerPath = New-RoundedRectPath ($pad + 5.0) ($pad + 5.0) ($box - 10.0) ($box - 10.0) ($rad - 4.0)
+$innerPath = New-RoundedRectPath ($pad + 6.0) ($pad + 6.0) ($box - 12.0) ($box - 12.0) ($rad - 5.0)
 $topHighlightPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(34, 255, 255, 255), 2.5)
 $g.DrawPath($topHighlightPen, $innerPath)
 
-# Bold WTJ monogram: WT in #F5F5F7 + J in #30D158
+# Bold WTJ monogram: WT in #F5F5F7 + J in accent color
 $fontFamily = New-Object System.Drawing.FontFamily("Segoe UI")
-$font = New-Object System.Drawing.Font($fontFamily, 146.0, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
+$font = New-Object System.Drawing.Font($fontFamily, ${palette.showDevPill ? '138.0' : '146.0'}, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
 $fmt = [System.Drawing.StringFormat]::GenericTypographic
 $fmt.FormatFlags = [System.Drawing.StringFormatFlags]::MeasureTrailingSpaces
 
@@ -112,15 +134,36 @@ $jSize = $g.MeasureString("J", $font, 1000, $fmt)
 $gap = 4.0
 $totalW = $wtSize.Width + $gap + $jSize.Width
 $startX = ($S - $totalW) / 2.0 - 4.0
-$textY = ($S - $wtSize.Height) / 2.0 - 2.0
+$textY = ($S - $wtSize.Height) / 2.0 + (${palette.textShiftY})
 
 $whiteBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 245, 245, 247))
-$greenBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 48, 209, 88))
+$accentBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(${palette.accent}))
 
 $g.DrawString("WT", $font, $whiteBrush, [float]$startX, [float]$textY, $fmt)
-$g.DrawString("J", $font, $greenBrush, [float]($startX + $wtSize.Width + $gap), [float]$textY, $fmt)
+$g.DrawString("J", $font, $accentBrush, [float]($startX + $wtSize.Width + $gap), [float]$textY, $fmt)
 
-$bmp.Save("${masterPngPath.replace(/\\/g, '\\\\')}", [System.Drawing.Imaging.ImageFormat]::Png)
+${
+  palette.showDevPill
+    ? `
+# High-contrast DEV pill badge at bottom
+$pillW = 210.0
+$pillH = 74.0
+$pillX = ($S - $pillW) / 2.0
+$pillY = 362.0
+$pillPath = New-RoundedRectPath $pillX $pillY $pillW $pillH 37.0
+$g.FillPath($accentBrush, $pillPath)
+
+$devFont = New-Object System.Drawing.Font($fontFamily, 48.0, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
+$devSize = $g.MeasureString("DEV", $devFont, 1000, $fmt)
+$devX = $pillX + ($pillW - $devSize.Width) / 2.0 - 2.0
+$devY = $pillY + ($pillH - $devSize.Height) / 2.0 - 1.0
+$darkTextBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 13, 10, 20))
+$g.DrawString("DEV", $devFont, $darkTextBrush, [float]$devX, [float]$devY, $fmt)
+`
+    : ''
+}
+
+$bmp.Save(${psSingleQuote(masterPngPath)}, [System.Drawing.Imaging.ImageFormat]::Png)
 
 $sizes = @(16, 32, 48, 64, 128, 256)
 foreach ($sz in $sizes) {
@@ -131,7 +174,7 @@ foreach ($sz in $sizes) {
   $og.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
   $og.Clear([System.Drawing.Color]::Transparent)
   $og.DrawImage($bmp, 0, 0, $sz, $sz)
-  $outPath = Join-Path "${tmpDir.replace(/\\/g, '\\\\')}" ("icon-" + $sz + ".png")
+  $outPath = Join-Path ${psSingleQuote(tmpDir)} ("icon-" + $sz + ".png")
   $outBmp.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)
   $og.Dispose()
   $outBmp.Dispose()
@@ -155,10 +198,10 @@ try {
   const mainPng = pngEntries[pngEntries.length - 1].png;
   const icoBuf = buildIcoFromPngs(pngEntries);
 
-  fs.writeFileSync(path.join(BUILD_DIR, 'icon.png'), mainPng);
-  fs.writeFileSync(path.join(BUILD_DIR, 'icon.ico'), icoBuf);
+  fs.writeFileSync(path.join(BUILD_DIR, `${outBaseName}.png`), mainPng);
+  fs.writeFileSync(path.join(BUILD_DIR, `${outBaseName}.ico`), icoBuf);
 
-  console.log(`Generated WTJ badge icon.png (${mainPng.length} bytes) and icon.ico (${icoBuf.length} bytes)`);
+  console.log(`Generated WTJ ${isDevVariant ? 'DEV ' : ''}badge ${outBaseName}.png (${mainPng.length} bytes) and ${outBaseName}.ico (${icoBuf.length} bytes)`);
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

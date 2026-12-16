@@ -1,7 +1,13 @@
 import { Router } from 'express';
 import { db, mapTradeRow, runInTransaction, toSqlBool } from '../db.js';
+import { normalizeCurrency } from '../services/marketData.js';
 
 const router = Router();
+
+function getPortfolioBaseCurrency() {
+  const row = db.prepare('SELECT base_currency FROM portfolio_config WHERE id = 1').get();
+  return normalizeCurrency(row?.base_currency, 'USD');
+}
 
 function getTradeWithExecutions(id) {
   const row = db.prepare('SELECT * FROM trades WHERE id = ?').get(id);
@@ -36,6 +42,33 @@ function nullableNum(v) {
   return Number.isFinite(n) ? n : null;
 }
 
+function finiteNum(v, fallback) {
+  if (v === null || v === undefined || v === '') return fallback;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function normalizeIsoDate(raw) {
+  const trimmed = String(raw || '').trim();
+  if (trimmed) return trimmed;
+  return new Date().toISOString().slice(0, 10);
+}
+
+export function calcPlannedRiskUsd(entryPrice, stopLossPrice, positionSizeUsd) {
+  const entry = Number(entryPrice);
+  const stop = Number(stopLossPrice);
+  const size = Number(positionSizeUsd);
+  const floor = Math.max(1, Number.isFinite(size) && size > 0 ? size * 0.01 : 1);
+  if (!Number.isFinite(entry) || entry <= 0 || !Number.isFinite(size) || size <= 0) {
+    return floor;
+  }
+  const rawRisk =
+    Number.isFinite(stop) && stop > 0 && entry > stop
+      ? ((entry - stop) / entry) * size
+      : 0;
+  return Math.max(floor, rawRisk);
+}
+
 router.get('/', (_req, res) => {
   res.json(getAllTradesWithExecutions());
 });
@@ -43,13 +76,31 @@ router.get('/', (_req, res) => {
 router.post('/', (req, res) => {
   const b = req.body || {};
   const ticker = String(b.ticker || '').trim().toUpperCase();
-  const entryDate = String(b.entry_date || new Date().toISOString().slice(0, 10));
+  const entryDate = normalizeIsoDate(b.entry_date);
   const entryPrice = Number(b.entry_price);
   const positionSizeUsd = Number(b.position_size_usd);
 
   if (!ticker || !Number.isFinite(entryPrice) || entryPrice <= 0 || !Number.isFinite(positionSizeUsd) || positionSizeUsd <= 0) {
     return res.status(400).json({ error: 'Valid ticker, entry_price, and position_size_usd are required' });
   }
+
+  const rawFees = b.fees_usd === undefined || b.fees_usd === null || b.fees_usd === '' ? 0 : Number(b.fees_usd);
+  if (!Number.isFinite(rawFees) || rawFees < 0) {
+    return res.status(400).json({ error: 'fees_usd must be a non-negative number' });
+  }
+  const feesUsd = Number(rawFees.toFixed(2));
+  const feesEstimated = feesUsd > 0 ? toSqlBool(b.fees_estimated) : 0;
+  const rawPlanned = nullableNum(b.planned_entry_price);
+  if (b.planned_entry_price !== undefined && b.planned_entry_price !== null && b.planned_entry_price !== '' && (rawPlanned === null || rawPlanned <= 0)) {
+    return res.status(400).json({ error: 'planned_entry_price must be a positive number' });
+  }
+  const plannedEntryPrice = rawPlanned !== null && rawPlanned > 0 ? rawPlanned : null;
+
+  const baseCurrency = getPortfolioBaseCurrency();
+  const tradeCurrency = normalizeCurrency(b.currency, baseCurrency);
+  const rawFx = Number(b.fx_rate_to_base);
+  const fxRateToBase =
+    tradeCurrency === baseCurrency ? 1 : Number.isFinite(rawFx) && rawFx > 0 ? rawFx : 1;
 
   const shares = positionSizeUsd / entryPrice;
   const currentPrice = Number.isFinite(Number(b.current_price)) && Number(b.current_price) > 0
@@ -63,8 +114,8 @@ router.post('/', (req, res) => {
 
   const info = db.prepare(`
     INSERT INTO trades (
-      ticker, company_name, sector, correlation_group, status, timeframe,
-      entry_date, entry_price, current_price, position_size_usd, shares, remaining_shares,
+      ticker, company_name, currency, fx_rate_to_base, sector, correlation_group, status, timeframe,
+      entry_date, entry_price, planned_entry_price, current_price, position_size_usd, fees_usd, fees_estimated, shares, remaining_shares,
       market_cap_m, beta_1y, analyst_rating, rsi_14, dd_score, fear_greed_index,
       entry_line_type, htf_bounce_confirmed, ltf_confluence, no_body_cross_confirmed,
       historical_respects_count, local_low_price, bounce_5pct_confirmed,
@@ -78,8 +129,8 @@ router.post('/', (req, res) => {
       dd_notes, reddit_key_stats, team_checked, lessons_learned,
       entry_chart_path, exit_chart_path, is_demo, created_at, updated_at
     ) VALUES (
-      ?, ?, ?, ?, 'OPEN', ?,
-      ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?, ?, 'OPEN', ?,
+      ?, ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?,
       ?, ?, ?,
@@ -96,26 +147,31 @@ router.post('/', (req, res) => {
   `).run(
     ticker,
     String(b.company_name || '').trim(),
+    tradeCurrency,
+    fxRateToBase,
     String(b.sector || 'General').trim(),
     String(b.correlation_group || '').trim(),
     String(b.timeframe || '4H+1D'),
     entryDate,
     entryPrice,
+    plannedEntryPrice,
     currentPrice,
     positionSizeUsd,
+    feesUsd,
+    feesEstimated,
     shares,
     shares,
-    Number(b.market_cap_m ?? 0),
-    Number(b.beta_1y ?? 1.0),
+    finiteNum(b.market_cap_m, 0),
+    finiteNum(b.beta_1y, 1.0),
     String(b.analyst_rating || 'Strong Buy'),
-    Number(b.rsi_14 ?? 40),
-    Number(b.dd_score ?? 6),
+    finiteNum(b.rsi_14, 40),
+    Math.max(1, Math.min(10, Math.round(finiteNum(b.dd_score, 6)))),
     nullableNum(b.fear_greed_index),
     String(b.entry_line_type || 'HTF_LTF_CONFLUENCE'),
     toSqlBool(b.htf_bounce_confirmed),
     toSqlBool(b.ltf_confluence),
     toSqlBool(b.no_body_cross_confirmed),
-    Number(b.historical_respects_count ?? 0),
+    Math.max(0, Math.round(finiteNum(b.historical_respects_count, 0))),
     nullableNum(b.local_low_price),
     toSqlBool(b.bounce_5pct_confirmed),
     nullableNum(b.l1_price),
@@ -161,23 +217,102 @@ router.put('/:id', (req, res) => {
   const b = req.body || {};
   const now = new Date().toISOString();
 
+  const nextTicker = b.ticker !== undefined ? String(b.ticker).trim().toUpperCase() : String(existing.ticker).trim().toUpperCase();
+  if (!nextTicker) {
+    return res.status(400).json({ error: 'Ticker symbol cannot be empty' });
+  }
+
   const nextEntryPrice = b.entry_price !== undefined ? Number(b.entry_price) : Number(existing.entry_price);
   const nextPositionSize = b.position_size_usd !== undefined ? Number(b.position_size_usd) : Number(existing.position_size_usd);
-  let nextShares = Number(existing.shares);
-  let nextRemaining = Number(existing.remaining_shares);
+  const nextCurrentPrice = b.current_price !== undefined ? Number(b.current_price) : Number(existing.current_price);
+  const nextStopLossPrice = b.stop_loss_price !== undefined ? Number(b.stop_loss_price) : Number(existing.stop_loss_price);
 
-  // Recalculate shares if OPEN (no partial executions yet) and entry_price or position_size changed
-  if (existing.status === 'OPEN' && (b.entry_price !== undefined || b.position_size_usd !== undefined)) {
-    if (nextEntryPrice > 0 && nextPositionSize > 0) {
-      nextShares = nextPositionSize / nextEntryPrice;
-      nextRemaining = nextShares;
+  if (!Number.isFinite(nextEntryPrice) || nextEntryPrice <= 0) {
+    return res.status(400).json({ error: 'entry_price must be a positive number' });
+  }
+  if (!Number.isFinite(nextPositionSize) || nextPositionSize <= 0) {
+    return res.status(400).json({ error: 'position_size_usd must be a positive number' });
+  }
+  if (!Number.isFinite(nextCurrentPrice) || nextCurrentPrice <= 0) {
+    return res.status(400).json({ error: 'current_price must be a positive number' });
+  }
+  if (!Number.isFinite(nextStopLossPrice) || nextStopLossPrice < 0) {
+    return res.status(400).json({ error: 'stop_loss_price must be a non-negative number' });
+  }
+
+  const nextFeesUsdRaw =
+    b.fees_usd !== undefined && b.fees_usd !== null && b.fees_usd !== ''
+      ? Number(b.fees_usd)
+      : Number(existing.fees_usd ?? 0);
+  if (!Number.isFinite(nextFeesUsdRaw) || nextFeesUsdRaw < 0) {
+    return res.status(400).json({ error: 'fees_usd must be a non-negative number' });
+  }
+  const nextFeesUsd = Number(nextFeesUsdRaw.toFixed(2));
+  const nextFeesEstimated =
+    b.fees_estimated !== undefined
+      ? (nextFeesUsd > 0 ? toSqlBool(b.fees_estimated) : 0)
+      : b.fees_usd !== undefined && Math.abs(nextFeesUsd - Number(existing.fees_usd ?? 0)) > 1e-6
+      ? 0
+      : Number(existing.fees_estimated ?? 0);
+
+  let nextPlannedEntryPrice = existing.planned_entry_price ?? null;
+  if (b.planned_entry_price !== undefined) {
+    if (b.planned_entry_price === null || b.planned_entry_price === '') {
+      nextPlannedEntryPrice = null;
+    } else {
+      const parsedPlanned = Number(b.planned_entry_price);
+      if (!Number.isFinite(parsedPlanned) || parsedPlanned <= 0) {
+        return res.status(400).json({ error: 'planned_entry_price must be a positive number' });
+      }
+      nextPlannedEntryPrice = parsedPlanned;
     }
   }
 
+  const execCountRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM trade_executions WHERE trade_id = ?')
+    .get(id);
+  const hasExecutions = Number(execCountRow?.cnt || 0) > 0;
+  const entryChanged = Math.abs(nextEntryPrice - Number(existing.entry_price)) > 1e-6;
+  const sizeChanged = Math.abs(nextPositionSize - Number(existing.position_size_usd)) > 1e-6;
+  const sharesLocked =
+    existing.status !== 'OPEN' ||
+    hasExecutions ||
+    Math.abs(Number(existing.shares) - Number(existing.remaining_shares)) > 1e-6;
+
+  if (sharesLocked && (entryChanged || sizeChanged)) {
+    return res.status(400).json({
+      error: 'Cannot modify entry price or position size after partial exits, buybacks, or closing.',
+    });
+  }
+
+  let nextShares = Number(existing.shares);
+  let nextRemaining = Number(existing.remaining_shares);
+
+  // Recalculate shares only for clean OPEN trades when entry_price or position_size_usd actually changed
+  if (!sharesLocked && (entryChanged || sizeChanged)) {
+    nextShares = nextPositionSize / nextEntryPrice;
+    nextRemaining = nextShares;
+  }
+
+  let nextRMultiple = Number(existing.r_multiple);
+  if (existing.status === 'CLOSED' && Math.abs(nextStopLossPrice - Number(existing.stop_loss_price)) > 1e-6) {
+    const plannedRiskUsd = calcPlannedRiskUsd(nextEntryPrice, nextStopLossPrice, nextPositionSize);
+    nextRMultiple = Number((Number(existing.realized_pnl_usd) / plannedRiskUsd).toFixed(2));
+  }
+
+  const baseCurrency = getPortfolioBaseCurrency();
+  const nextCurrency =
+    b.currency !== undefined
+      ? normalizeCurrency(b.currency, baseCurrency)
+      : normalizeCurrency(existing.currency, baseCurrency);
+  const rawNextFx = b.fx_rate_to_base !== undefined ? Number(b.fx_rate_to_base) : Number(existing.fx_rate_to_base);
+  const nextFxRateToBase =
+    nextCurrency === baseCurrency ? 1 : Number.isFinite(rawNextFx) && rawNextFx > 0 ? rawNextFx : 1;
+
   db.prepare(`
     UPDATE trades SET
-      ticker = ?, company_name = ?, sector = ?, correlation_group = ?, timeframe = ?,
-      entry_date = ?, entry_price = ?, current_price = ?, position_size_usd = ?, shares = ?, remaining_shares = ?,
+      ticker = ?, company_name = ?, currency = ?, fx_rate_to_base = ?, sector = ?, correlation_group = ?, timeframe = ?,
+      entry_date = ?, entry_price = ?, planned_entry_price = ?, current_price = ?, position_size_usd = ?, fees_usd = ?, fees_estimated = ?, shares = ?, remaining_shares = ?,
       market_cap_m = ?, beta_1y = ?, analyst_rating = ?, rsi_14 = ?, dd_score = ?, fear_greed_index = ?,
       entry_line_type = ?, htf_bounce_confirmed = ?, ltf_confluence = ?, no_body_cross_confirmed = ?,
       historical_respects_count = ?, local_low_price = ?, bounce_5pct_confirmed = ?,
@@ -186,33 +321,41 @@ router.put('/:id', (req, res) => {
       volume_absorption = ?, ssl_sweep = ?, clear_low_vol_setup = ?,
       tp_safe_price = ?, tp_max_price = ?, stop_loss_price = ?, secondary_ltf_stop_price = ?,
       ema10_under_2days = ?, ema21_failed_close = ?, ema50_hit_magnet = ?,
+      r_multiple = ?,
       dd_notes = ?, reddit_key_stats = ?, team_checked = ?, lessons_learned = ?,
       sold_too_early = ?, reversed_after_exit = ?,
       entry_chart_path = ?, exit_chart_path = ?, is_demo = ?, updated_at = ?
     WHERE id = ?
   `).run(
-    String(b.ticker ?? existing.ticker).trim().toUpperCase(),
+    nextTicker,
     String(b.company_name ?? existing.company_name ?? '').trim(),
-    String(b.sector ?? existing.sector).trim(),
+    nextCurrency,
+    nextFxRateToBase,
+    String(b.sector ?? existing.sector ?? '').trim(),
     String(b.correlation_group ?? existing.correlation_group ?? '').trim(),
     String(b.timeframe ?? existing.timeframe),
-    String(b.entry_date ?? existing.entry_date),
+    b.entry_date !== undefined ? normalizeIsoDate(b.entry_date) : String(existing.entry_date),
     nextEntryPrice,
-    b.current_price !== undefined ? Number(b.current_price) : Number(existing.current_price),
+    nextPlannedEntryPrice,
+    nextCurrentPrice,
     nextPositionSize,
+    nextFeesUsd,
+    nextFeesEstimated,
     nextShares,
     nextRemaining,
-    b.market_cap_m !== undefined ? Number(b.market_cap_m) : Number(existing.market_cap_m),
-    b.beta_1y !== undefined ? Number(b.beta_1y) : Number(existing.beta_1y),
+    b.market_cap_m !== undefined ? finiteNum(b.market_cap_m, Number(existing.market_cap_m)) : Number(existing.market_cap_m),
+    b.beta_1y !== undefined ? finiteNum(b.beta_1y, Number(existing.beta_1y)) : Number(existing.beta_1y),
     String(b.analyst_rating ?? existing.analyst_rating),
-    b.rsi_14 !== undefined ? Number(b.rsi_14) : Number(existing.rsi_14),
-    b.dd_score !== undefined ? Number(b.dd_score) : Number(existing.dd_score),
+    b.rsi_14 !== undefined ? finiteNum(b.rsi_14, Number(existing.rsi_14)) : Number(existing.rsi_14),
+    b.dd_score !== undefined ? Math.max(1, Math.min(10, Math.round(finiteNum(b.dd_score, Number(existing.dd_score))))) : Number(existing.dd_score),
     b.fear_greed_index !== undefined ? nullableNum(b.fear_greed_index) : existing.fear_greed_index,
     String(b.entry_line_type ?? existing.entry_line_type),
     toSqlBool(b.htf_bounce_confirmed !== undefined ? b.htf_bounce_confirmed : existing.htf_bounce_confirmed),
     toSqlBool(b.ltf_confluence !== undefined ? b.ltf_confluence : existing.ltf_confluence),
     toSqlBool(b.no_body_cross_confirmed !== undefined ? b.no_body_cross_confirmed : existing.no_body_cross_confirmed),
-    b.historical_respects_count !== undefined ? Number(b.historical_respects_count) : Number(existing.historical_respects_count),
+    b.historical_respects_count !== undefined
+      ? Math.max(0, Math.round(finiteNum(b.historical_respects_count, Number(existing.historical_respects_count))))
+      : Number(existing.historical_respects_count),
     b.local_low_price !== undefined ? nullableNum(b.local_low_price) : existing.local_low_price,
     toSqlBool(b.bounce_5pct_confirmed !== undefined ? b.bounce_5pct_confirmed : existing.bounce_5pct_confirmed),
     b.l1_price !== undefined ? nullableNum(b.l1_price) : existing.l1_price,
@@ -229,11 +372,12 @@ router.put('/:id', (req, res) => {
     toSqlBool(b.clear_low_vol_setup !== undefined ? b.clear_low_vol_setup : existing.clear_low_vol_setup),
     b.tp_safe_price !== undefined ? nullableNum(b.tp_safe_price) : existing.tp_safe_price,
     b.tp_max_price !== undefined ? nullableNum(b.tp_max_price) : existing.tp_max_price,
-    b.stop_loss_price !== undefined ? Number(b.stop_loss_price) : Number(existing.stop_loss_price),
+    nextStopLossPrice,
     b.secondary_ltf_stop_price !== undefined ? nullableNum(b.secondary_ltf_stop_price) : existing.secondary_ltf_stop_price,
     toSqlBool(b.ema10_under_2days !== undefined ? b.ema10_under_2days : existing.ema10_under_2days),
     toSqlBool(b.ema21_failed_close !== undefined ? b.ema21_failed_close : existing.ema21_failed_close),
     toSqlBool(b.ema50_hit_magnet !== undefined ? b.ema50_hit_magnet : existing.ema50_hit_magnet),
+    nextRMultiple,
     String(b.dd_notes ?? existing.dd_notes ?? ''),
     String(b.reddit_key_stats ?? existing.reddit_key_stats ?? ''),
     toSqlBool(b.team_checked !== undefined ? b.team_checked : existing.team_checked),
@@ -261,57 +405,71 @@ router.post('/:id/partial-exit', (req, res) => {
   }
 
   const {
-    execution_date = new Date().toISOString().slice(0, 10),
+    execution_date,
     price,
     pct_of_remaining = 50,
+    exit_reason,
+    fees_usd = 0,
+    fees_estimated,
     notes = '',
   } = req.body || {};
 
+  const cleanDate = normalizeIsoDate(execution_date);
   const exitPrice = Number(price);
   const pct = Number(pct_of_remaining);
+  const execFeeRaw = fees_usd === undefined || fees_usd === null || fees_usd === '' ? 0 : Number(fees_usd);
   if (!Number.isFinite(exitPrice) || exitPrice <= 0) {
     return res.status(400).json({ error: 'Valid partial exit price is required' });
   }
   if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
     return res.status(400).json({ error: 'pct_of_remaining must be between 1 and 100' });
   }
+  if (!Number.isFinite(execFeeRaw) || execFeeRaw < 0) {
+    return res.status(400).json({ error: 'fees_usd must be a non-negative number' });
+  }
+  const execFee = Number(execFeeRaw.toFixed(2));
 
   const remaining = Number(trade.remaining_shares);
   const sharesSold = remaining * (pct / 100);
   const nextRemaining = Math.max(0, remaining - sharesSold);
   const partialPnl = Number(((exitPrice - Number(trade.entry_price)) * sharesSold).toFixed(2));
   const totalRealized = Number((Number(trade.realized_pnl_usd) + partialPnl).toFixed(2));
+  const totalFees = Number((Number(trade.fees_usd || 0) + execFee).toFixed(2));
+  const nextFeesEstimated =
+    fees_estimated === false && execFee > 0 && !trade.fees_estimated
+      ? 0
+      : fees_estimated === true && execFee > 0
+      ? 1
+      : Number(trade.fees_estimated ? 1 : 0);
   const now = new Date().toISOString();
 
   runInTransaction(() => {
     db.prepare(`
       INSERT INTO trade_executions (
-        trade_id, execution_type, execution_date, price, shares, pct_of_position, ema_level, realized_pnl_usd, notes, created_at
-      ) VALUES (?, 'PARTIAL_EXIT', ?, ?, ?, ?, NULL, ?, ?, ?)
-    `).run(id, String(execution_date), exitPrice, sharesSold, pct, partialPnl, String(notes || ''), now);
+        trade_id, execution_type, execution_date, price, shares, pct_of_position, ema_level, realized_pnl_usd, fees_usd, notes, created_at
+      ) VALUES (?, 'PARTIAL_EXIT', ?, ?, ?, ?, NULL, ?, ?, ?, ?)
+    `).run(id, cleanDate, exitPrice, sharesSold, pct, partialPnl, execFee, String(notes || ''), now);
 
     if (nextRemaining <= 0.000001) {
       const totalPct = Number(trade.position_size_usd) > 0
         ? Number(((totalRealized / Number(trade.position_size_usd)) * 100).toFixed(2))
         : 0;
-      const riskUsd = Math.max(
-        Number(trade.position_size_usd) * 0.01,
-        Math.abs(Number(trade.entry_price) - Number(trade.stop_loss_price)) * Number(trade.shares)
-      );
+      const riskUsd = calcPlannedRiskUsd(trade.entry_price, trade.stop_loss_price, trade.position_size_usd);
       const rMultiple = Number((totalRealized / riskUsd).toFixed(2));
+      const closeReason = String(exit_reason || 'Manual/Sentiment');
 
       db.prepare(`
         UPDATE trades
         SET status = 'CLOSED', remaining_shares = 0, current_price = ?, exit_date = ?, exit_price = ?,
-            realized_pnl_usd = ?, realized_pnl_pct = ?, r_multiple = ?, exit_reason = 'TP Safe 50%', updated_at = ?
+            realized_pnl_usd = ?, realized_pnl_pct = ?, r_multiple = ?, fees_usd = ?, fees_estimated = ?, exit_reason = ?, updated_at = ?
         WHERE id = ?
-      `).run(exitPrice, String(execution_date), exitPrice, totalRealized, totalPct, rMultiple, now, id);
+      `).run(exitPrice, cleanDate, exitPrice, totalRealized, totalPct, rMultiple, totalFees, nextFeesEstimated, closeReason, now, id);
     } else {
       db.prepare(`
         UPDATE trades
-        SET status = 'PARTIAL', remaining_shares = ?, current_price = ?, realized_pnl_usd = ?, updated_at = ?
+        SET status = 'PARTIAL', remaining_shares = ?, current_price = ?, realized_pnl_usd = ?, fees_usd = ?, fees_estimated = ?, updated_at = ?
         WHERE id = ?
-      `).run(nextRemaining, exitPrice, totalRealized, now, id);
+      `).run(nextRemaining, exitPrice, totalRealized, totalFees, nextFeesEstimated, now, id);
     }
   });
 
@@ -329,18 +487,26 @@ router.post('/:id/buyback', (req, res) => {
   }
 
   const {
-    execution_date = new Date().toISOString().slice(0, 10),
+    execution_date,
     price,
     amount_usd,
     ema_level = '21 EMA',
+    fees_usd = 0,
+    fees_estimated,
     notes = '',
   } = req.body || {};
 
+  const cleanDate = normalizeIsoDate(execution_date);
   const buyPrice = Number(price);
   const addUsd = Number(amount_usd);
+  const execFeeRaw = fees_usd === undefined || fees_usd === null || fees_usd === '' ? 0 : Number(fees_usd);
   if (!Number.isFinite(buyPrice) || buyPrice <= 0 || !Number.isFinite(addUsd) || addUsd <= 0) {
     return res.status(400).json({ error: 'Valid buyback price and amount_usd are required' });
   }
+  if (!Number.isFinite(execFeeRaw) || execFeeRaw < 0) {
+    return res.status(400).json({ error: 'fees_usd must be a non-negative number' });
+  }
+  const execFee = Number(execFeeRaw.toFixed(2));
 
   const addedShares = addUsd / buyPrice;
   const oldRemaining = Number(trade.remaining_shares);
@@ -348,20 +514,27 @@ router.post('/:id/buyback', (req, res) => {
   const blendedEntry = (oldRemaining * Number(trade.entry_price) + addUsd) / newRemaining;
   const newTotalShares = Number(trade.shares) + addedShares;
   const newPositionSizeUsd = Number(trade.position_size_usd) + addUsd;
+  const totalFees = Number((Number(trade.fees_usd || 0) + execFee).toFixed(2));
+  const nextFeesEstimated =
+    fees_estimated === false && execFee > 0 && !trade.fees_estimated
+      ? 0
+      : fees_estimated === true && execFee > 0
+      ? 1
+      : Number(trade.fees_estimated ? 1 : 0);
   const now = new Date().toISOString();
 
   runInTransaction(() => {
     db.prepare(`
       INSERT INTO trade_executions (
-        trade_id, execution_type, execution_date, price, shares, pct_of_position, ema_level, realized_pnl_usd, notes, created_at
-      ) VALUES (?, 'EMA_BUYBACK', ?, ?, ?, NULL, ?, 0, ?, ?)
-    `).run(id, String(execution_date), buyPrice, addedShares, String(ema_level), String(notes || ''), now);
+        trade_id, execution_type, execution_date, price, shares, pct_of_position, ema_level, realized_pnl_usd, fees_usd, notes, created_at
+      ) VALUES (?, 'EMA_BUYBACK', ?, ?, ?, NULL, ?, 0, ?, ?, ?)
+    `).run(id, cleanDate, buyPrice, addedShares, String(ema_level), execFee, String(notes || ''), now);
 
     db.prepare(`
       UPDATE trades
-      SET entry_price = ?, current_price = ?, shares = ?, remaining_shares = ?, position_size_usd = ?, updated_at = ?
+      SET entry_price = ?, current_price = ?, shares = ?, remaining_shares = ?, position_size_usd = ?, fees_usd = ?, fees_estimated = ?, updated_at = ?
       WHERE id = ?
-    `).run(Number(blendedEntry.toFixed(4)), buyPrice, newTotalShares, newRemaining, Number(newPositionSizeUsd.toFixed(2)), now, id);
+    `).run(Number(blendedEntry.toFixed(4)), buyPrice, newTotalShares, newRemaining, Number(newPositionSizeUsd.toFixed(2)), totalFees, nextFeesEstimated, now, id);
   });
 
   res.json(getTradeWithExecutions(id));
@@ -378,19 +551,40 @@ router.post('/:id/close', (req, res) => {
   }
 
   const {
-    exit_date = new Date().toISOString().slice(0, 10),
+    exit_date,
     exit_price,
     exit_reason = 'Reversal Warning Sign',
     sold_too_early = false,
     reversed_after_exit = false,
-    lessons_learned = '',
+    lessons_learned,
     exit_chart_path,
+    exit_fees_usd,
+    fees_usd,
+    fees_estimated,
   } = req.body || {};
 
+  const cleanExitDate = normalizeIsoDate(exit_date);
   const finalExitPrice = Number(exit_price);
   if (!Number.isFinite(finalExitPrice) || finalExitPrice <= 0) {
     return res.status(400).json({ error: 'Valid exit_price is required' });
   }
+  const rawExitFee =
+    exit_fees_usd !== undefined && exit_fees_usd !== null && exit_fees_usd !== ''
+      ? Number(exit_fees_usd)
+      : fees_usd !== undefined && fees_usd !== null && fees_usd !== ''
+      ? Number(fees_usd)
+      : 0;
+  if (!Number.isFinite(rawExitFee) || rawExitFee < 0) {
+    return res.status(400).json({ error: 'exit_fees_usd must be a non-negative number' });
+  }
+  const exitFee = Number(rawExitFee.toFixed(2));
+  const totalFees = Number((Number(trade.fees_usd || 0) + exitFee).toFixed(2));
+  const nextFeesEstimated =
+    fees_estimated === false && exitFee > 0 && !trade.fees_estimated
+      ? 0
+      : fees_estimated === true && exitFee > 0
+      ? 1
+      : Number(trade.fees_estimated ? 1 : 0);
 
   const remaining = Number(trade.remaining_shares);
   const finalLegPnl = (finalExitPrice - Number(trade.entry_price)) * remaining;
@@ -400,11 +594,9 @@ router.post('/:id/close', (req, res) => {
     ? Number(((totalRealizedPnl / totalCapitalAllocated) * 100).toFixed(2))
     : 0;
 
-  const plannedRiskUsd = Math.max(
-    totalCapitalAllocated * 0.01,
-    Math.abs(Number(trade.entry_price) - Number(trade.stop_loss_price)) * Number(trade.shares)
-  );
+  const plannedRiskUsd = calcPlannedRiskUsd(trade.entry_price, trade.stop_loss_price, totalCapitalAllocated);
   const rMultiple = Number((totalRealizedPnl / plannedRiskUsd).toFixed(2));
+  const nextLessons = lessons_learned !== undefined ? String(lessons_learned) : String(trade.lessons_learned || '');
   const now = new Date().toISOString();
 
   db.prepare(`
@@ -417,6 +609,8 @@ router.post('/:id/close', (req, res) => {
       realized_pnl_usd = ?,
       realized_pnl_pct = ?,
       r_multiple = ?,
+      fees_usd = ?,
+      fees_estimated = ?,
       exit_reason = ?,
       sold_too_early = ?,
       reversed_after_exit = ?,
@@ -426,15 +620,17 @@ router.post('/:id/close', (req, res) => {
     WHERE id = ?
   `).run(
     finalExitPrice,
-    String(exit_date),
+    cleanExitDate,
     finalExitPrice,
     totalRealizedPnl,
     realizedPct,
     rMultiple,
+    totalFees,
+    nextFeesEstimated,
     String(exit_reason),
     toSqlBool(sold_too_early),
     toSqlBool(reversed_after_exit),
-    String(lessons_learned || trade.lessons_learned || ''),
+    nextLessons,
     exit_chart_path !== undefined ? (exit_chart_path ? String(exit_chart_path) : null) : trade.exit_chart_path,
     now,
     id

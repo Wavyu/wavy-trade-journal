@@ -12,7 +12,7 @@ router.get('/', (_req, res) => {
 
 router.put('/:monthKey', (req, res) => {
   const monthKey = String(req.params.monthKey || '').trim();
-  if (!/^\d{4}-\d{2}$/.test(monthKey)) {
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(monthKey)) {
     return res.status(400).json({ error: 'Invalid monthKey format (expected YYYY-MM)' });
   }
 

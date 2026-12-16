@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { CheckCircle2, Lock, Sparkles } from 'lucide-react';
 import { api } from '../lib/api';
-import type { PortfolioSummary } from '../types/trading';
+import { SUPPORTED_CURRENCIES, type PortfolioSummary } from '../types/trading';
+import { getCurrencyShortLabel } from '../lib/strategy';
 
 interface OnboardingModalProps {
   portfolio: PortfolioSummary;
@@ -9,25 +10,60 @@ interface OnboardingModalProps {
 }
 
 export function OnboardingModal({ portfolio, onCompleted }: OnboardingModalProps) {
-  const [totalCapital, setTotalCapital] = useState(String(portfolio.config.total_capital || 10000));
-  const [swingPct, setSwingPct] = useState(String(portfolio.config.swing_target_pct || 55));
-  const [etfPct, setEtfPct] = useState(String(portfolio.config.etf_target_pct || 30));
-  const [cashPct, setCashPct] = useState(String(portfolio.config.cash_target_pct || 15));
-  const [baseMaxPct, setBaseMaxPct] = useState(String(portfolio.config.base_max_pos_pct || 20));
+  const [totalCapital, setTotalCapital] = useState(String(portfolio.config.total_capital ?? 10000));
+  const [baseCurrency, setBaseCurrency] = useState(portfolio.config.base_currency || 'USD');
+  const [swingPct, setSwingPct] = useState(String(portfolio.config.swing_target_pct ?? 55));
+  const [etfPct, setEtfPct] = useState(String(portfolio.config.etf_target_pct ?? 30));
+  const [cashPct, setCashPct] = useState(String(portfolio.config.cash_target_pct ?? 15));
+  const [baseMaxPct, setBaseMaxPct] = useState(String(portfolio.config.base_max_pos_pct ?? 60));
+  const [targetStocks, setTargetStocks] = useState(
+    String(portfolio.config.target_simultaneous_stocks ?? 4)
+  );
+  const [riskPerTradePct, setRiskPerTradePct] = useState(
+    String(portfolio.config.swing_risk_per_trade_pct ?? 3)
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const splitSum = Number(swingPct || 0) + Number(etfPct || 0) + Number(cashPct || 0);
-  const isSplitValid = Math.abs(splitSum - 100) <= 0.01;
-  const isCapitalValid = Number(totalCapital) > 0;
+  const numSwing = Number(swingPct);
+  const numEtf = Number(etfPct);
+  const numCash = Number(cashPct);
+  const splitSum = (Number.isFinite(numSwing) ? numSwing : 0) + (Number.isFinite(numEtf) ? numEtf : 0) + (Number.isFinite(numCash) ? numCash : 0);
+  const eachSplitValid =
+    Number.isFinite(numSwing) && numSwing >= 0 && numSwing <= 100 &&
+    Number.isFinite(numEtf) && numEtf >= 0 && numEtf <= 100 &&
+    Number.isFinite(numCash) && numCash >= 0 && numCash <= 100;
+  const isSplitValid = eachSplitValid && Math.abs(splitSum - 100) <= 0.01;
+  const numCapital = Number(totalCapital);
+  const isCapitalValid = Number.isFinite(numCapital) && numCapital > 0;
 
   const saveAndFinish = async ({ loadSampleTrades }: { loadSampleTrades: boolean }) => {
+    const numBaseMax = Number(baseMaxPct);
+    const numStocks = Math.round(Number(targetStocks));
+    const numRisk = Number(riskPerTradePct);
+
     if (!isCapitalValid) {
-      setError('Starting capital must be greater than 0.');
+      setError('Starting capital must be a valid number greater than 0.');
+      return;
+    }
+    if (!eachSplitValid) {
+      setError('Each allocation percentage must be between 0% and 100%.');
       return;
     }
     if (!isSplitValid) {
       setError(`Allocation split must total 100% (currently ${splitSum}%).`);
+      return;
+    }
+    if (!Number.isFinite(numBaseMax) || numBaseMax < 5 || numBaseMax > 100) {
+      setError('Hard max single position (%) must be between 5 and 100.');
+      return;
+    }
+    if (!Number.isFinite(numStocks) || numStocks < 1 || numStocks > 20) {
+      setError('Target simultaneous stocks must be between 1 and 20.');
+      return;
+    }
+    if (!Number.isFinite(numRisk) || numRisk < 0.25 || numRisk > 25) {
+      setError('Max risk per trade (% of swing pool) must be between 0.25 and 25.');
       return;
     }
 
@@ -35,16 +71,20 @@ export function OnboardingModal({ portfolio, onCompleted }: OnboardingModalProps
     setError(null);
     try {
       await api.updatePortfolioConfig({
-        total_capital: Number(totalCapital),
-        swing_target_pct: Number(swingPct),
-        etf_target_pct: Number(etfPct),
-        cash_target_pct: Number(cashPct),
-        base_max_pos_pct: Number(baseMaxPct) || 20,
-        onboarding_completed: true,
+        total_capital: numCapital,
+        base_currency: baseCurrency,
+        swing_target_pct: numSwing,
+        etf_target_pct: numEtf,
+        cash_target_pct: numCash,
+        base_max_pos_pct: numBaseMax,
+        swing_risk_per_trade_pct: numRisk,
+        target_simultaneous_stocks: numStocks,
+        onboarding_completed: !loadSampleTrades,
       });
 
       if (loadSampleTrades) {
         await api.loadDemo();
+        await api.updatePortfolioConfig({ onboarding_completed: true });
       }
 
       await onCompleted();
@@ -111,28 +151,70 @@ export function OnboardingModal({ portfolio, onCompleted }: OnboardingModalProps
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label className="mb-1 block text-[11px] font-medium text-[#A1A1AA]">
-                Starting Total Capital ($)
+                Starting Total Capital ({getCurrencyShortLabel(baseCurrency)})
               </label>
-              <input
-                type="number"
-                step="100"
-                min="1"
-                value={totalCapital}
-                onChange={(e) => setTotalCapital(e.target.value)}
-                className="glass-input w-full rounded-lg px-3 py-2 text-sm tabular-nums"
-              />
+              <div className="flex gap-1.5">
+                <select
+                  value={baseCurrency}
+                  onChange={(e) => setBaseCurrency(e.target.value)}
+                  className="glass-input w-24 shrink-0 rounded-lg px-2 py-2 text-sm font-medium"
+                  aria-label="Base Currency"
+                >
+                  {SUPPORTED_CURRENCIES.map((cur) => (
+                    <option key={cur} value={cur}>
+                      {cur}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="number"
+                  step="any"
+                  min="1"
+                  value={totalCapital}
+                  onChange={(e) => setTotalCapital(e.target.value)}
+                  className="glass-input w-full rounded-lg px-3 py-2 text-sm tabular-nums"
+                />
+              </div>
             </div>
             <div>
               <label className="mb-1 block text-[11px] font-medium text-[#A1A1AA]">
-                Base Max Position (% of Swing Pool)
+                Hard Max Single Pos (% Swing Pool)
               </label>
               <input
                 type="number"
                 step="1"
                 min="5"
-                max="50"
+                max="100"
                 value={baseMaxPct}
                 onChange={(e) => setBaseMaxPct(e.target.value)}
+                className="glass-input w-full rounded-lg px-3 py-2 text-sm tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-[#A1A1AA]">
+                Target Simultaneous Stocks (n)
+              </label>
+              <input
+                type="number"
+                step="1"
+                min="1"
+                max="20"
+                value={targetStocks}
+                onChange={(e) => setTargetStocks(e.target.value)}
+                className="glass-input w-full rounded-lg px-3 py-2 text-sm tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-[#A1A1AA]">
+                Max Risk / Trade (% Swing Pool)
+              </label>
+              <input
+                type="number"
+                step="0.25"
+                min="0.25"
+                max="25"
+                value={riskPerTradePct}
+                onChange={(e) => setRiskPerTradePct(e.target.value)}
                 className="glass-input w-full rounded-lg px-3 py-2 text-sm tabular-nums"
               />
             </div>
@@ -154,7 +236,9 @@ export function OnboardingModal({ portfolio, onCompleted }: OnboardingModalProps
                 <label className="mb-1 block text-[10px] text-[#8E8E93]">Swing Pool (%)</label>
                 <input
                   type="number"
-                  step="1"
+                  step="any"
+                  min="0"
+                  max="100"
                   value={swingPct}
                   onChange={(e) => setSwingPct(e.target.value)}
                   className="glass-input w-full rounded-lg px-2.5 py-1.5 text-sm tabular-nums"
@@ -164,7 +248,9 @@ export function OnboardingModal({ portfolio, onCompleted }: OnboardingModalProps
                 <label className="mb-1 block text-[10px] text-[#8E8E93]">Core ETFs (%)</label>
                 <input
                   type="number"
-                  step="1"
+                  step="any"
+                  min="0"
+                  max="100"
                   value={etfPct}
                   onChange={(e) => setEtfPct(e.target.value)}
                   className="glass-input w-full rounded-lg px-2.5 py-1.5 text-sm tabular-nums"
@@ -174,7 +260,9 @@ export function OnboardingModal({ portfolio, onCompleted }: OnboardingModalProps
                 <label className="mb-1 block text-[10px] text-[#8E8E93]">Cash Reserve (%)</label>
                 <input
                   type="number"
-                  step="1"
+                  step="any"
+                  min="0"
+                  max="100"
                   value={cashPct}
                   onChange={(e) => setCashPct(e.target.value)}
                   className="glass-input w-full rounded-lg px-2.5 py-1.5 text-sm tabular-nums"

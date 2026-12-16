@@ -15,9 +15,17 @@ export interface DesktopUpdateState {
   message?: string;
 }
 
+export interface DesktopWindowMeta {
+  isDevInstance: boolean;
+  platform: string;
+}
+
 export interface ApexDesktopBridge {
   isDesktop: boolean;
+  platform?: string;
   getVersion: () => Promise<string>;
+  getWindowMeta?: () => Promise<DesktopWindowMeta>;
+  setTitleBarTheme?: (theme: 'dark' | 'light') => void;
   getUpdateState: () => Promise<DesktopUpdateState>;
   checkForUpdates: () => Promise<DesktopUpdateState>;
   installUpdate: () => Promise<void>;

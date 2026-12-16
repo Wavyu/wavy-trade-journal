@@ -11,11 +11,20 @@ import {
   YAxis,
 } from 'recharts';
 import { Award, Layers, TrendingDown, TrendingUp, Trophy } from 'lucide-react';
-import { calcDaysHeld, formatPct, formatUsd } from '../lib/strategy';
+import { getBlurClass, usePrivacy } from '../lib/privacy';
+import {
+  calcDaysHeld,
+  formatMoney,
+  formatPct,
+  getCurrencyPrefix,
+  getCurrencyShortLabel,
+  toBaseAmount,
+} from '../lib/strategy';
 import type { Trade } from '../types/trading';
 
 interface SectorStockAnalyticsProps {
   trades: Trade[];
+  baseCurrency?: string;
 }
 
 type MetricKey = 'pnl' | 'returnPct';
@@ -55,17 +64,24 @@ interface CustomTooltipPayloadItem<T> {
   payload?: T;
 }
 
-function getTradePnl(t: Trade): number {
-  if (t.status === 'CLOSED') return t.realized_pnl_usd;
-  return t.realized_pnl_usd + (t.current_price - t.entry_price) * t.remaining_shares;
+function getTradePnlBase(t: Trade): number {
+  const nativePnl =
+    t.status === 'CLOSED'
+      ? t.realized_pnl_usd
+      : t.realized_pnl_usd + (t.current_price - t.entry_price) * t.remaining_shares;
+  return toBaseAmount(nativePnl, t.fx_rate_to_base);
 }
 
 function SectorChartTooltip({
   active,
   payload,
+  baseCurrency,
+  blurred,
 }: {
   active?: boolean;
   payload?: CustomTooltipPayloadItem<SectorRow>[];
+  baseCurrency: string;
+  blurred?: boolean;
 }) {
   if (!active || !payload?.length || !payload[0]?.payload) return null;
   const d = payload[0].payload;
@@ -73,17 +89,19 @@ function SectorChartTooltip({
     <div
       className="rounded-lg px-3.5 py-2.5 text-xs shadow-2xl"
       style={{
-        backgroundColor: 'rgba(22, 22, 26, 0.94)',
-        border: '1px solid rgba(255, 255, 255, 0.12)',
-        color: '#F5F5F7',
+        backgroundColor: 'var(--tooltip-bg)',
+        border: '1px solid var(--tooltip-border)',
+        color: 'var(--tooltip-text)',
       }}
     >
       <div className="font-semibold text-[#F5F5F7]">{d.sector}</div>
       <div className="mt-1.5 space-y-1 tabular-nums">
         <div className="flex items-center justify-between gap-4">
           <span className="text-[#8E8E93]">Net P&amp;L:</span>
-          <span className={`font-semibold ${d.totalPnl >= 0 ? 'text-[#30D158]' : 'text-[#FF453A]'}`}>
-            {formatUsd(d.totalPnl, true)}
+          <span
+            className={`font-semibold ${d.totalPnl >= 0 ? 'text-[#30D158]' : 'text-[#FF453A]'} ${getBlurClass(Boolean(blurred), 'sm')}`}
+          >
+            {formatMoney(d.totalPnl, baseCurrency, true)}
           </span>
         </div>
         <div className="flex items-center justify-between gap-4">
@@ -110,9 +128,13 @@ function SectorChartTooltip({
 function StockChartTooltip({
   active,
   payload,
+  baseCurrency,
+  blurred,
 }: {
   active?: boolean;
   payload?: CustomTooltipPayloadItem<StockRow>[];
+  baseCurrency: string;
+  blurred?: boolean;
 }) {
   if (!active || !payload?.length || !payload[0]?.payload) return null;
   const d = payload[0].payload;
@@ -120,9 +142,9 @@ function StockChartTooltip({
     <div
       className="rounded-lg px-3.5 py-2.5 text-xs shadow-2xl"
       style={{
-        backgroundColor: 'rgba(22, 22, 26, 0.94)',
-        border: '1px solid rgba(255, 255, 255, 0.12)',
-        color: '#F5F5F7',
+        backgroundColor: 'var(--tooltip-bg)',
+        border: '1px solid var(--tooltip-border)',
+        color: 'var(--tooltip-text)',
       }}
     >
       <div className="flex items-center gap-2">
@@ -133,8 +155,10 @@ function StockChartTooltip({
       <div className="mt-1.5 space-y-1 tabular-nums">
         <div className="flex items-center justify-between gap-4">
           <span className="text-[#8E8E93]">Net P&amp;L:</span>
-          <span className={`font-semibold ${d.totalPnl >= 0 ? 'text-[#30D158]' : 'text-[#FF453A]'}`}>
-            {formatUsd(d.totalPnl, true)}
+          <span
+            className={`font-semibold ${d.totalPnl >= 0 ? 'text-[#30D158]' : 'text-[#FF453A]'} ${getBlurClass(Boolean(blurred), 'sm')}`}
+          >
+            {formatMoney(d.totalPnl, baseCurrency, true)}
           </span>
         </div>
         <div className="flex items-center justify-between gap-4">
@@ -187,7 +211,10 @@ function RankBadge({ rank }: { rank: number }) {
   );
 }
 
-export function SectorStockAnalytics({ trades }: SectorStockAnalyticsProps) {
+export function SectorStockAnalytics({ trades, baseCurrency = 'USD' }: SectorStockAnalyticsProps) {
+  const { blurPnl } = usePrivacy();
+  const curPrefix = getCurrencyPrefix(baseCurrency);
+  const curLabel = getCurrencyShortLabel(baseCurrency);
   const [metric, setMetric] = useState<MetricKey>('pnl');
   const [scope, setScope] = useState<ScopeKey>('closed');
   const [leaderboardMode, setLeaderboardMode] = useState<LeaderboardMode>('stocks');
@@ -199,15 +226,16 @@ export function SectorStockAnalytics({ trades }: SectorStockAnalyticsProps) {
   );
 
   const sectorRows = useMemo<SectorRow[]>(() => {
-    const groups = new Map<string, Trade[]>();
+    const groups = new Map<string, { label: string; list: Trade[] }>();
     for (const t of scopedTrades) {
-      const key = (t.sector || 'Uncategorized').trim() || 'Uncategorized';
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key)!.push(t);
+      const label = (t.sector || 'Unassigned').trim() || 'Unassigned';
+      const key = label.toLowerCase();
+      if (!groups.has(key)) groups.set(key, { label, list: [] });
+      groups.get(key)!.list.push(t);
     }
 
     const rows: SectorRow[] = [];
-    for (const [sector, list] of groups.entries()) {
+    for (const { label: sector, list } of groups.values()) {
       const tickers = Array.from(new Set(list.map((t) => t.ticker.trim().toUpperCase()))).sort();
       let wins = 0;
       let losses = 0;
@@ -216,16 +244,17 @@ export function SectorStockAnalytics({ trades }: SectorStockAnalyticsProps) {
       let totalDays = 0;
 
       for (const t of list) {
-        const pnl = getTradePnl(t);
+        const pnl = getTradePnlBase(t);
         if (pnl > 0) wins += 1;
-        else losses += 1;
+        else if (pnl < 0) losses += 1;
         totalPnl += pnl;
-        totalCapital += Math.max(0, t.position_size_usd);
+        totalCapital += Math.max(0, toBaseAmount(t.position_size_usd, t.fx_rate_to_base));
         totalDays += calcDaysHeld(t.entry_date, t.exit_date);
       }
 
       const count = list.length;
-      const winRate = count > 0 ? Number(((wins / count) * 100).toFixed(1)) : 0;
+      const decided = wins + losses;
+      const winRate = decided > 0 ? Number(((wins / decided) * 100).toFixed(1)) : 0;
       const returnPct = totalCapital > 0 ? Number(((totalPnl / totalCapital) * 100).toFixed(2)) : 0;
       const avgDays = count > 0 ? Number((totalDays / count).toFixed(1)) : 0;
 
@@ -265,16 +294,17 @@ export function SectorStockAnalytics({ trades }: SectorStockAnalyticsProps) {
 
       for (const t of list) {
         if (t.status !== 'CLOSED') openCount += 1;
-        const pnl = getTradePnl(t);
+        const pnl = getTradePnlBase(t);
         if (pnl > 0) wins += 1;
-        else losses += 1;
+        else if (pnl < 0) losses += 1;
         totalPnl += pnl;
-        totalCapital += Math.max(0, t.position_size_usd);
+        totalCapital += Math.max(0, toBaseAmount(t.position_size_usd, t.fx_rate_to_base));
         totalDays += calcDaysHeld(t.entry_date, t.exit_date);
       }
 
       const count = list.length;
-      const winRate = count > 0 ? Number(((wins / count) * 100).toFixed(1)) : 0;
+      const decided = wins + losses;
+      const winRate = decided > 0 ? Number(((wins / decided) * 100).toFixed(1)) : 0;
       const returnPct = totalCapital > 0 ? Number(((totalPnl / totalCapital) * 100).toFixed(2)) : 0;
       const avgDays = count > 0 ? Number((totalDays / count).toFixed(1)) : 0;
       const firstWithName = list.find((t) => t.company_name?.trim());
@@ -283,7 +313,7 @@ export function SectorStockAnalytics({ trades }: SectorStockAnalyticsProps) {
       rows.push({
         ticker,
         companyName: firstWithName?.company_name?.trim() || '',
-        sector: firstWithSector?.sector?.trim() || 'Uncategorized',
+        sector: firstWithSector?.sector?.trim() || 'Unassigned',
         trades: count,
         openCount,
         wins,
@@ -329,9 +359,17 @@ export function SectorStockAnalytics({ trades }: SectorStockAnalyticsProps) {
     return Math.max(1, ...activeLeaderboardRows.map((r) => Math.abs(r[valKey])));
   }, [activeLeaderboardRows, sortBy]);
 
-  const topPerformer = activeLeaderboardRows[0];
+  const pnlRankedRows = useMemo(
+    () =>
+      [...(leaderboardMode === 'stocks' ? stockRows : sectorRows)].sort(
+        (a, b) => b.totalPnl - a.totalPnl || b.returnPct - a.returnPct
+      ),
+    [leaderboardMode, stockRows, sectorRows]
+  );
+
+  const topPerformer = pnlRankedRows[0] ?? null;
   const bottomLaggard =
-    activeLeaderboardRows.length >= 2 ? activeLeaderboardRows[activeLeaderboardRows.length - 1] : null;
+    pnlRankedRows.length >= 2 ? pnlRankedRows[pnlRankedRows.length - 1] : null;
 
   const sectorChartHeight = Math.max(220, sortedSectorChartData.length * 46);
   const stockChartHeight = Math.max(220, sortedStockChartData.length * 44);
@@ -366,7 +404,7 @@ export function SectorStockAnalytics({ trades }: SectorStockAnalyticsProps) {
                   : 'text-[#8E8E93] hover:text-[#F5F5F7]'
               }`}
             >
-              Net P&amp;L ($)
+              Net P&amp;L ({curLabel})
             </button>
             <button
               type="button"
@@ -419,7 +457,7 @@ export function SectorStockAnalytics({ trades }: SectorStockAnalyticsProps) {
                 Performance by Sector
               </h4>
               <p className="text-xs text-[#8E8E93]">
-                {metric === 'pnl' ? 'Cumulative Net P&L ($)' : 'Capital-weighted Return (%)'} per sector
+                {metric === 'pnl' ? `Cumulative Net P&L (${curLabel})` : 'Capital-weighted Return (%)'} per sector
               </p>
             </div>
             <span className="rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[11px] text-[#A1A1AA] tabular-nums">
@@ -432,42 +470,60 @@ export function SectorStockAnalytics({ trades }: SectorStockAnalyticsProps) {
               No {scope === 'closed' ? 'closed ' : ''}trades available to chart by sector.
             </div>
           ) : (
-            <div className="max-h-80 overflow-y-auto pr-1">
-              <div style={{ height: `${sectorChartHeight}px`, width: '100%' }}>
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart
-                    data={sortedSectorChartData}
-                    layout="vertical"
-                    margin={{ top: 6, right: 20, left: 8, bottom: 6 }}
-                  >
-                    <CartesianGrid stroke="rgba(255,255,255,0.06)" strokeDasharray="3 3" horizontal={false} />
-                    <XAxis
-                      type="number"
-                      stroke="#8E8E93"
-                      fontSize={11}
-                      tickFormatter={(v: number) => (metric === 'pnl' ? `$${v}` : `${v}%`)}
-                    />
-                    <YAxis
-                      type="category"
-                      dataKey="sector"
-                      width={122}
-                      stroke="#A1A1AA"
-                      fontSize={11}
-                      tickLine={false}
-                    />
-                    <Tooltip content={<SectorChartTooltip />} cursor={{ fill: 'rgba(255,255,255,0.03)' }} />
-                    <ReferenceLine x={0} stroke="rgba(255,255,255,0.2)" />
-                    <Bar dataKey={metricKey} radius={[0, 4, 4, 0]} maxBarSize={24}>
-                      {sortedSectorChartData.map((entry) => (
-                        <Cell
-                          key={entry.sector}
-                          fill={entry[metricKey] >= 0 ? '#30D158' : '#FF453A'}
-                        />
-                      ))}
-                    </Bar>
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
+            <div style={{ height: `${sectorChartHeight}px`, width: '100%' }}>
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart
+                  data={sortedSectorChartData}
+                  layout="vertical"
+                  margin={{ top: 6, right: 20, left: 8, bottom: 6 }}
+                >
+                  <CartesianGrid stroke="rgba(255,255,255,0.06)" strokeDasharray="3 3" horizontal={false} />
+                  <XAxis
+                    type="number"
+                    stroke="#8E8E93"
+                    fontSize={11}
+                    tick={{
+                      fill: '#8E8E93',
+                      fontSize: 11,
+                      style: metric === 'pnl' && blurPnl ? { filter: 'blur(4px)', userSelect: 'none' } : undefined,
+                    }}
+                    tickFormatter={(v: number) =>
+                      metric === 'pnl'
+                        ? v < 0
+                          ? `-${curPrefix}${Math.abs(v)}`
+                          : `${curPrefix}${v}`
+                        : `${v}%`
+                    }
+                  />
+                  <YAxis
+                    type="category"
+                    dataKey="sector"
+                    width={122}
+                    stroke="#A1A1AA"
+                    fontSize={11}
+                    tickLine={false}
+                  />
+                  <Tooltip
+                    content={<SectorChartTooltip baseCurrency={baseCurrency} blurred={blurPnl} />}
+                    cursor={{ fill: 'rgba(255,255,255,0.03)' }}
+                  />
+                  <ReferenceLine x={0} stroke="rgba(255,255,255,0.2)" />
+                  <Bar dataKey={metricKey} radius={[0, 4, 4, 0]} maxBarSize={24}>
+                    {sortedSectorChartData.map((entry) => (
+                      <Cell
+                        key={entry.sector}
+                        fill={
+                          entry[metricKey] > 0
+                            ? '#30D158'
+                            : entry[metricKey] < 0
+                            ? '#FF453A'
+                            : '#8E8E93'
+                        }
+                      />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
             </div>
           )}
         </div>
@@ -480,7 +536,7 @@ export function SectorStockAnalytics({ trades }: SectorStockAnalyticsProps) {
                 Performance by Individual Stock
               </h4>
               <p className="text-xs text-[#8E8E93]">
-                {metric === 'pnl' ? 'Cumulative Net P&L ($)' : 'Capital-weighted Return (%)'} per ticker
+                {metric === 'pnl' ? `Cumulative Net P&L (${curLabel})` : 'Capital-weighted Return (%)'} per ticker
               </p>
             </div>
             <span className="rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[11px] text-[#A1A1AA] tabular-nums">
@@ -493,42 +549,60 @@ export function SectorStockAnalytics({ trades }: SectorStockAnalyticsProps) {
               No {scope === 'closed' ? 'closed ' : ''}trades available to chart by ticker.
             </div>
           ) : (
-            <div className="max-h-80 overflow-y-auto pr-1">
-              <div style={{ height: `${stockChartHeight}px`, width: '100%' }}>
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart
-                    data={sortedStockChartData}
-                    layout="vertical"
-                    margin={{ top: 6, right: 20, left: 8, bottom: 6 }}
-                  >
-                    <CartesianGrid stroke="rgba(255,255,255,0.06)" strokeDasharray="3 3" horizontal={false} />
-                    <XAxis
-                      type="number"
-                      stroke="#8E8E93"
-                      fontSize={11}
-                      tickFormatter={(v: number) => (metric === 'pnl' ? `$${v}` : `${v}%`)}
-                    />
-                    <YAxis
-                      type="category"
-                      dataKey="ticker"
-                      width={76}
-                      stroke="#A1A1AA"
-                      fontSize={11}
-                      tickLine={false}
-                    />
-                    <Tooltip content={<StockChartTooltip />} cursor={{ fill: 'rgba(255,255,255,0.03)' }} />
-                    <ReferenceLine x={0} stroke="rgba(255,255,255,0.2)" />
-                    <Bar dataKey={metricKey} radius={[0, 4, 4, 0]} maxBarSize={24}>
-                      {sortedStockChartData.map((entry) => (
-                        <Cell
-                          key={entry.ticker}
-                          fill={entry[metricKey] >= 0 ? '#30D158' : '#FF453A'}
-                        />
-                      ))}
-                    </Bar>
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
+            <div style={{ height: `${stockChartHeight}px`, width: '100%' }}>
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart
+                  data={sortedStockChartData}
+                  layout="vertical"
+                  margin={{ top: 6, right: 20, left: 8, bottom: 6 }}
+                >
+                  <CartesianGrid stroke="rgba(255,255,255,0.06)" strokeDasharray="3 3" horizontal={false} />
+                  <XAxis
+                    type="number"
+                    stroke="#8E8E93"
+                    fontSize={11}
+                    tick={{
+                      fill: '#8E8E93',
+                      fontSize: 11,
+                      style: metric === 'pnl' && blurPnl ? { filter: 'blur(4px)', userSelect: 'none' } : undefined,
+                    }}
+                    tickFormatter={(v: number) =>
+                      metric === 'pnl'
+                        ? v < 0
+                          ? `-${curPrefix}${Math.abs(v)}`
+                          : `${curPrefix}${v}`
+                        : `${v}%`
+                    }
+                  />
+                  <YAxis
+                    type="category"
+                    dataKey="ticker"
+                    width={76}
+                    stroke="#A1A1AA"
+                    fontSize={11}
+                    tickLine={false}
+                  />
+                  <Tooltip
+                    content={<StockChartTooltip baseCurrency={baseCurrency} blurred={blurPnl} />}
+                    cursor={{ fill: 'rgba(255,255,255,0.03)' }}
+                  />
+                  <ReferenceLine x={0} stroke="rgba(255,255,255,0.2)" />
+                  <Bar dataKey={metricKey} radius={[0, 4, 4, 0]} maxBarSize={24}>
+                    {sortedStockChartData.map((entry) => (
+                      <Cell
+                        key={entry.ticker}
+                        fill={
+                          entry[metricKey] > 0
+                            ? '#30D158'
+                            : entry[metricKey] < 0
+                            ? '#FF453A'
+                            : '#8E8E93'
+                        }
+                      />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
             </div>
           )}
         </div>
@@ -607,28 +681,40 @@ export function SectorStockAnalytics({ trades }: SectorStockAnalyticsProps) {
         </div>
 
         {/* Highlight Chips */}
-        {activeLeaderboardRows.length >= 2 && topPerformer && (
+        {pnlRankedRows.length >= 2 && topPerformer && (
           <div className="mt-3.5 flex flex-wrap items-center gap-2 text-xs">
-            <div className="inline-flex items-center gap-1.5 rounded-lg border border-[#30D158]/25 bg-[#30D158]/[0.07] px-3 py-1 text-[#30D158]">
-              <TrendingUp className="h-3.5 w-3.5" />
-              <span>
-                Top Performer:{' '}
-                <strong className="text-[#F5F5F7]">
-                  {'ticker' in topPerformer ? topPerformer.ticker : topPerformer.sector}
-                </strong>{' '}
-                ({formatUsd(topPerformer.totalPnl, true)} · {formatPct(topPerformer.returnPct, true)})
-              </span>
-            </div>
+            {topPerformer.totalPnl > 0 && (
+              <div className="inline-flex items-center gap-1.5 rounded-lg border border-[#30D158]/25 bg-[#30D158]/[0.07] px-3 py-1 text-[#30D158]">
+                <TrendingUp className="h-3.5 w-3.5 shrink-0" />
+                <span className="inline-flex items-center gap-1.5 tabular-nums">
+                  <span>Top Performer:</span>
+                  <strong className="text-[#F5F5F7]">
+                    {'ticker' in topPerformer ? topPerformer.ticker : topPerformer.sector}
+                  </strong>
+                  <span className="opacity-45">·</span>
+                  <span className="font-medium">{formatPct(topPerformer.returnPct, true)}</span>
+                  <span className="opacity-45">·</span>
+                  <span className={getBlurClass(blurPnl, 'sm')}>
+                    {formatMoney(topPerformer.totalPnl, baseCurrency, true)}
+                  </span>
+                </span>
+              </div>
+            )}
 
             {bottomLaggard && bottomLaggard.totalPnl < 0 && (
               <div className="inline-flex items-center gap-1.5 rounded-lg border border-[#FF453A]/25 bg-[#FF453A]/[0.07] px-3 py-1 text-[#FF6961]">
-                <TrendingDown className="h-3.5 w-3.5" />
-                <span>
-                  Bottom Laggard:{' '}
+                <TrendingDown className="h-3.5 w-3.5 shrink-0" />
+                <span className="inline-flex items-center gap-1.5 tabular-nums">
+                  <span>Bottom Laggard:</span>
                   <strong className="text-[#F5F5F7]">
                     {'ticker' in bottomLaggard ? bottomLaggard.ticker : bottomLaggard.sector}
-                  </strong>{' '}
-                  ({formatUsd(bottomLaggard.totalPnl, true)} · {formatPct(bottomLaggard.returnPct, true)})
+                  </strong>
+                  <span className="opacity-45">·</span>
+                  <span className="font-medium">{formatPct(bottomLaggard.returnPct, true)}</span>
+                  <span className="opacity-45">·</span>
+                  <span className={getBlurClass(blurPnl, 'sm')}>
+                    {formatMoney(bottomLaggard.totalPnl, baseCurrency, true)}
+                  </span>
                 </span>
               </div>
             )}
@@ -652,7 +738,7 @@ export function SectorStockAnalytics({ trades }: SectorStockAnalyticsProps) {
                   <th className="px-3 py-2.5 text-center">Trades (W/L)</th>
                   <th className="px-3 py-2.5">Win Rate</th>
                   {leaderboardMode === 'stocks' && <th className="px-3 py-2.5 text-right">Avg Hold</th>}
-                  <th className="px-3 py-2.5 text-right">Net P&amp;L ($)</th>
+                  <th className="px-3 py-2.5 text-right">Net P&amp;L ({curLabel})</th>
                   <th className="px-3 py-2.5 text-right">Return (%)</th>
                   <th className="w-32 px-3 py-2.5">Impact</th>
                 </tr>
@@ -707,7 +793,9 @@ export function SectorStockAnalytics({ trades }: SectorStockAnalyticsProps) {
                               row.totalPnl >= 0 ? 'text-[#30D158]' : 'text-[#FF453A]'
                             }`}
                           >
-                            {formatUsd(row.totalPnl, true)}
+                            <span className={getBlurClass(blurPnl, 'md')}>
+                              {formatMoney(row.totalPnl, baseCurrency, true)}
+                            </span>
                           </td>
                           <td
                             className={`px-3 py-3 text-right font-semibold tabular-nums ${
@@ -776,7 +864,9 @@ export function SectorStockAnalytics({ trades }: SectorStockAnalyticsProps) {
                               row.totalPnl >= 0 ? 'text-[#30D158]' : 'text-[#FF453A]'
                             }`}
                           >
-                            {formatUsd(row.totalPnl, true)}
+                            <span className={getBlurClass(blurPnl, 'md')}>
+                              {formatMoney(row.totalPnl, baseCurrency, true)}
+                            </span>
                           </td>
                           <td
                             className={`px-3 py-3 text-right font-semibold tabular-nums ${

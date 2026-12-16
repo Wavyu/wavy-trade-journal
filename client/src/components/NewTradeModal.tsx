@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertOctagon,
   AlertTriangle,
@@ -13,11 +13,28 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { getLocalTodayIso } from '../lib/calendar';
-import { evaluatePreTradeGuardrails, formatUsd } from '../lib/strategy';
+import {
+  calcBouncePct,
+  DEFAULT_BASE_MAX_POS_PCT,
+  DEFAULT_IBKR_FEE_PLAN,
+  estimateIbkrCommission,
+  evaluatePreTradeGuardrails,
+  formatMoney,
+  formatPrice,
+  getCurrencyShortLabel,
+  IBKR_FEE_PLAN_STORAGE_KEY,
+  MAX_STOP_LOSS_PCT,
+  MIN_REVERSAL_BOUNCE_PCT,
+  MIN_STOP_LOSS_PCT,
+  normalizeIbkrFeePlan,
+  type IbkrFeePlan,
+} from '../lib/strategy';
 import {
   ENTRY_LINE_LABELS,
+  SUPPORTED_CURRENCIES,
   type AnalystRating,
   type EntryLineType,
+  type MarketSearchResult,
   type MarketSnapshot,
   type MarketStructure,
   type PortfolioSummary,
@@ -37,18 +54,28 @@ interface NewTradeModalProps {
   onPreviewChart: (path: string) => void;
 }
 
-function buildInitialForm(trade?: Trade | null, initialEntryDate?: string | null): TradeFormData {
+function buildInitialForm(
+  trade?: Trade | null,
+  initialEntryDate?: string | null,
+  defaultCurrency = 'USD',
+  defaultPositionSize = 2500
+): TradeFormData {
   if (trade) {
     return {
       ticker: trade.ticker,
       company_name: trade.company_name,
+      currency: trade.currency || defaultCurrency,
+      fx_rate_to_base: trade.fx_rate_to_base > 0 ? trade.fx_rate_to_base : 1,
       sector: trade.sector,
       correlation_group: trade.correlation_group,
       timeframe: trade.timeframe,
       entry_date: trade.entry_date,
       entry_price: trade.entry_price,
+      planned_entry_price: trade.planned_entry_price ?? null,
       current_price: trade.current_price,
       position_size_usd: trade.position_size_usd,
+      fees_usd: trade.fees_usd ?? 0,
+      fees_estimated: Boolean(trade.fees_estimated),
       market_cap_m: trade.market_cap_m,
       beta_1y: trade.beta_1y,
       analyst_rating: trade.analyst_rating,
@@ -96,13 +123,18 @@ function buildInitialForm(trade?: Trade | null, initialEntryDate?: string | null
   return {
     ticker: '',
     company_name: '',
+    currency: defaultCurrency,
+    fx_rate_to_base: 1,
     sector: '',
     correlation_group: '',
     timeframe: '4H+1D',
     entry_date: initialEntryDate || getLocalTodayIso(),
     entry_price: 0,
+    planned_entry_price: null,
     current_price: 0,
-    position_size_usd: 2500,
+    position_size_usd: defaultPositionSize,
+    fees_usd: 0,
+    fees_estimated: false,
     market_cap_m: 1000,
     beta_1y: 1.5,
     analyst_rating: 'Strong Buy',
@@ -147,6 +179,14 @@ function buildInitialForm(trade?: Trade | null, initialEntryDate?: string | null
   };
 }
 
+function calcStopLossPrice(entryPrice: number, pct: number): number {
+  return entryPrice > 0 ? Number((entryPrice * (1 - pct / 100)).toFixed(2)) : 0;
+}
+
+function clampStopLossPct(pct: number): number {
+  return Math.min(MAX_STOP_LOSS_PCT, Math.max(MIN_STOP_LOSS_PCT, Math.round(pct * 2) / 2));
+}
+
 export function NewTradeModal({
   portfolio,
   activeTrades,
@@ -156,33 +196,259 @@ export function NewTradeModal({
   onSaved,
   onPreviewChart,
 }: NewTradeModalProps) {
+  const baseCurrency = portfolio?.metrics.baseCurrency || portfolio?.config.base_currency || 'USD';
+  const defaultPositionSize = (() => {
+    const swingTarget = portfolio?.metrics.swingTargetUsd ?? 0;
+    const maxPosPct = portfolio?.config.base_max_pos_pct ?? DEFAULT_BASE_MAX_POS_PCT;
+    if (swingTarget > 0 && maxPosPct > 0) {
+      return Number(((swingTarget * maxPosPct) / 100).toFixed(2));
+    }
+    return 2500;
+  })();
   const [form, setForm] = useState<TradeFormData>(() =>
-    buildInitialForm(editingTrade, initialEntryDate)
+    buildInitialForm(editingTrade, initialEntryDate, baseCurrency, defaultPositionSize)
   );
+  const [stopLossPct, setStopLossPct] = useState<number>(() => {
+    if (editingTrade && editingTrade.entry_price > 0 && editingTrade.stop_loss_price > 0) {
+      const pct = ((editingTrade.entry_price - editingTrade.stop_loss_price) / editingTrade.entry_price) * 100;
+      if (Number.isFinite(pct) && pct > 0) {
+        return clampStopLossPct(pct);
+      }
+    }
+    return MIN_STOP_LOSS_PCT;
+  });
   const [showLPoints, setShowLPoints] = useState(
     Boolean(editingTrade?.l1_price || editingTrade?.h1_price || editingTrade?.l2_price || editingTrade?.h2_price || editingTrade?.l3_price)
   );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lookingUp, setLookingUp] = useState(false);
+  const [fetchingFx, setFetchingFx] = useState(false);
+  const [ibkrPlan, setIbkrPlan] = useState<IbkrFeePlan>(() => {
+    try {
+      return normalizeIbkrFeePlan(window.localStorage.getItem(IBKR_FEE_PLAN_STORAGE_KEY));
+    } catch {
+      return DEFAULT_IBKR_FEE_PLAN;
+    }
+  });
+  const [feesManuallyEdited, setFeesManuallyEdited] = useState<boolean>(() =>
+    Boolean(
+      editingTrade &&
+        !editingTrade.fees_estimated &&
+        (editingTrade.ibkr_source || (editingTrade.fees_usd ?? 0) > 0)
+    )
+  );
   const [snapshot, setSnapshot] = useState<MarketSnapshot | null>(null);
   const [lookupError, setLookupError] = useState<string | null>(null);
+  const [searchResults, setSearchResults] = useState<MarketSearchResult[]>([]);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchingTickers, setSearchingTickers] = useState(false);
+  const [highlightedIdx, setHighlightedIdx] = useState(0);
+  const tickerBoxRef = useRef<HTMLDivElement>(null);
+  const bounceManuallyOverriddenRef = useRef<boolean>(
+    (() => {
+      if (!editingTrade) return false;
+      const pct = calcBouncePct(editingTrade.entry_price, editingTrade.local_low_price);
+      return pct !== null && editingTrade.bounce_5pct_confirmed !== (pct >= MIN_REVERSAL_BOUNCE_PCT);
+    })()
+  );
+
+  const sharesLocked = Boolean(
+    editingTrade &&
+      (editingTrade.status !== 'OPEN' ||
+        (editingTrade.executions && editingTrade.executions.length > 0) ||
+        Math.abs(editingTrade.shares - editingTrade.remaining_shares) > 1e-6)
+  );
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (searchOpen) {
+          e.stopPropagation();
+          setSearchOpen(false);
+          return;
+        }
+        if (!saving) {
+          e.stopPropagation();
+          onClose();
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose, saving, searchOpen]);
+
+  useEffect(() => {
+    const handleMouseDown = (e: MouseEvent) => {
+      if (tickerBoxRef.current && !tickerBoxRef.current.contains(e.target as Node)) {
+        setSearchOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    return () => document.removeEventListener('mousedown', handleMouseDown);
+  }, []);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    const query = form.ticker.trim();
+    if (query.length < 2) {
+      setSearchResults([]);
+      setSearchingTickers(false);
+      return;
+    }
+
+    let cancelled = false;
+    setSearchingTickers(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await api.searchTickers(query);
+        if (!cancelled) {
+          setSearchResults(res.results || []);
+          setHighlightedIdx(0);
+        }
+      } catch {
+        if (!cancelled) {
+          setSearchResults([]);
+        }
+      } finally {
+        if (!cancelled) {
+          setSearchingTickers(false);
+        }
+      }
+    }, 260);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [form.ticker, searchOpen]);
+
+  const displayedStopLossPct = useMemo(() => {
+    if (form.entry_price > 0 && form.stop_loss_price > 0) {
+      const expectedFromSlider = calcStopLossPrice(form.entry_price, stopLossPct);
+      if (Math.abs(form.stop_loss_price - expectedFromSlider) < 0.005) {
+        return stopLossPct;
+      }
+      const actual = ((form.entry_price - form.stop_loss_price) / form.entry_price) * 100;
+      if (Number.isFinite(actual)) {
+        return Number(actual.toFixed(1));
+      }
+    }
+    return stopLossPct;
+  }, [form.entry_price, form.stop_loss_price, stopLossPct]);
 
   const guardrails = useMemo(
-    () => evaluatePreTradeGuardrails(form, portfolio, activeTrades, editingTrade?.id),
-    [form, portfolio, activeTrades, editingTrade?.id]
+    () => evaluatePreTradeGuardrails(form, portfolio, activeTrades, editingTrade?.id, stopLossPct),
+    [form, portfolio, activeTrades, editingTrade?.id, stopLossPct]
   );
 
   const swingTargetUsd = portfolio?.metrics.swingTargetUsd ?? 27500;
-  const posPctOfSwing = swingTargetUsd > 0 ? ((form.position_size_usd / swingTargetUsd) * 100).toFixed(1) : '0.0';
+  const tradeCurrency = (form.currency || baseCurrency).toUpperCase();
+  const tradeCurLabel = getCurrencyShortLabel(tradeCurrency);
+  const isCrossCurrency = tradeCurrency !== baseCurrency;
+  const posPctOfSwing =
+    swingTargetUsd > 0 ? ((guardrails.positionSizeBaseUsd / swingTargetUsd) * 100).toFixed(1) : '0.0';
+
+  const estShares = form.entry_price > 0 && form.position_size_usd > 0 ? form.position_size_usd / form.entry_price : 0;
+  const ibkrEstimate = useMemo(
+    () =>
+      estimateIbkrCommission({
+        shares: estShares,
+        tradeValue: form.position_size_usd,
+        currency: tradeCurrency,
+        ticker: form.ticker,
+        plan: ibkrPlan,
+      }),
+    [estShares, form.position_size_usd, tradeCurrency, form.ticker, ibkrPlan]
+  );
+
+  const handlePlanChange = (nextPlan: IbkrFeePlan) => {
+    setIbkrPlan(nextPlan);
+    setFeesManuallyEdited(false);
+    try {
+      window.localStorage.setItem(IBKR_FEE_PLAN_STORAGE_KEY, nextPlan);
+    } catch {
+      // Ignore storage failures
+    }
+  };
+
+  useEffect(() => {
+    if (feesManuallyEdited) return;
+    setForm((prev) => {
+      const nextEst = ibkrEstimate.fee;
+      const nextEstimatedFlag = nextEst > 0;
+      if (prev.fees_usd === nextEst && Boolean(prev.fees_estimated) === nextEstimatedFlag) {
+        return prev;
+      }
+      return {
+        ...prev,
+        fees_usd: nextEst,
+        fees_estimated: nextEstimatedFlag,
+      };
+    });
+  }, [ibkrEstimate.fee, feesManuallyEdited]);
+
+  const displayedOrderFee =
+    form.fees_usd && form.fees_usd > 0
+      ? form.fees_usd
+      : ibkrEstimate.fee;
+
+  const handleCurrencyChange = async (nextCurrency: string) => {
+    const clean = nextCurrency.trim().toUpperCase() || baseCurrency;
+    if (clean === baseCurrency) {
+      setForm((prev) => ({ ...prev, currency: clean, fx_rate_to_base: 1 }));
+      return;
+    }
+    setForm((prev) => ({ ...prev, currency: clean }));
+    setFetchingFx(true);
+    try {
+      const fx = await api.getFxRate(clean, baseCurrency);
+      setForm((prev) => (prev.currency === clean ? { ...prev, fx_rate_to_base: fx.rate } : prev));
+    } catch {
+      // Keep current fx_rate_to_base if offline; user can enter manually
+    } finally {
+      setFetchingFx(false);
+    }
+  };
+
+  const handleRefreshFx = async () => {
+    if (!isCrossCurrency) return;
+    setFetchingFx(true);
+    try {
+      const fx = await api.getFxRate(tradeCurrency, baseCurrency);
+      setForm((prev) => (prev.currency === tradeCurrency ? { ...prev, fx_rate_to_base: fx.rate } : prev));
+    } catch {
+      // Ignore transient FX error
+    } finally {
+      setFetchingFx(false);
+    }
+  };
 
   const updateField = <K extends keyof TradeFormData>(key: K, value: TradeFormData[K]) => {
+    if (key === 'bounce_5pct_confirmed') {
+      bounceManuallyOverriddenRef.current = true;
+    } else if (key === 'local_low_price') {
+      bounceManuallyOverriddenRef.current = false;
+    }
+
     setForm((prev) => {
       const next = { ...prev, [key]: value };
       if (key === 'entry_price' && typeof value === 'number') {
         if (!editingTrade) {
           next.current_price = value;
-          next.stop_loss_price = value > 0 ? Number((value * 0.95).toFixed(2)) : 0;
+          next.stop_loss_price = calcStopLossPrice(value, stopLossPct);
+        }
+        if (!bounceManuallyOverriddenRef.current) {
+          const bouncePct = calcBouncePct(value, next.local_low_price);
+          if (bouncePct !== null) {
+            next.bounce_5pct_confirmed = bouncePct >= MIN_REVERSAL_BOUNCE_PCT;
+          }
+        }
+      }
+      if (key === 'local_low_price') {
+        const bouncePct = calcBouncePct(next.entry_price, value as number | null);
+        if (bouncePct !== null) {
+          next.bounce_5pct_confirmed = bouncePct >= MIN_REVERSAL_BOUNCE_PCT;
         }
       }
       if (key === 'entry_line_type') {
@@ -191,6 +457,24 @@ export function NewTradeModal({
       }
       return next;
     });
+  };
+
+  const handleStopLossPctChange = (pct: number) => {
+    setStopLossPct(pct);
+    setForm((prev) => ({
+      ...prev,
+      stop_loss_price: prev.entry_price > 0 ? calcStopLossPrice(prev.entry_price, pct) : prev.stop_loss_price,
+    }));
+  };
+
+  const handleStopLossPriceChange = (price: number) => {
+    updateField('stop_loss_price', price);
+    if (form.entry_price > 0 && price > 0) {
+      const pct = ((form.entry_price - price) / form.entry_price) * 100;
+      if (Number.isFinite(pct)) {
+        setStopLossPct(clampStopLossPct(pct));
+      }
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -207,6 +491,12 @@ export function NewTradeModal({
       setError('Position size ($) must be greater than 0.');
       return;
     }
+    const resolvedStop =
+      form.stop_loss_price > 0 ? form.stop_loss_price : calcStopLossPrice(form.entry_price, stopLossPct);
+    if (!editingTrade && resolvedStop >= form.entry_price) {
+      setError('Stop-loss price must be strictly below entry price on a new trade.');
+      return;
+    }
 
     setSaving(true);
     setError(null);
@@ -216,7 +506,7 @@ export function NewTradeModal({
         ticker: form.ticker.trim().toUpperCase(),
         current_price: form.current_price > 0 ? form.current_price : form.entry_price,
         stop_loss_price:
-          form.stop_loss_price > 0 ? form.stop_loss_price : Number((form.entry_price * 0.95).toFixed(2)),
+          form.stop_loss_price > 0 ? form.stop_loss_price : calcStopLossPrice(form.entry_price, stopLossPct),
       };
       if (editingTrade) {
         await api.updateTrade(editingTrade.id, payload);
@@ -232,35 +522,56 @@ export function NewTradeModal({
     }
   };
 
-  const handleTickerLookup = async () => {
-    const clean = form.ticker.trim().toUpperCase();
+  const handleTickerLookup = async (overrideTicker?: string) => {
+    const clean = (overrideTicker ?? form.ticker).trim().toUpperCase();
     if (!clean) {
-      setLookupError('Enter a ticker symbol first (e.g. AMD, BTDR).');
+      setLookupError('Enter a ticker symbol or company name first (e.g. AMD, IDIA, Idorsia).');
       return;
     }
+    setSearchOpen(false);
+    setSearchResults([]);
     setLookingUp(true);
     setLookupError(null);
     try {
       const snap = await api.lookupTicker(clean);
       setSnapshot(snap);
-      setForm((prev) => ({
-        ...prev,
-        ticker: snap.ticker,
-        company_name: snap.companyName || prev.company_name,
-        sector: snap.sector || prev.sector,
-        current_price: snap.currentPrice,
-        entry_price: editingTrade ? prev.entry_price : snap.currentPrice,
-        stop_loss_price: editingTrade
-          ? prev.stop_loss_price
-          : Number((snap.currentPrice * 0.95).toFixed(2)),
-        market_cap_m: snap.marketCapM ?? prev.market_cap_m,
-        beta_1y: snap.beta1y ?? prev.beta_1y,
-        analyst_rating: snap.analystRating ?? prev.analyst_rating,
-        rsi_14: snap.rsi14 ?? prev.rsi_14,
-        below_3ema: snap.ema10 !== null && snap.ema21 !== null && snap.ema50 !== null
-          ? snap.below3Ema
-          : prev.below_3ema,
-      }));
+      setForm((prev) => {
+        const nextEntryPrice = editingTrade ? prev.entry_price : snap.currentPrice;
+        const nextBouncePct = calcBouncePct(nextEntryPrice, prev.local_low_price);
+        const nextCurrency = (snap.currency || baseCurrency).toUpperCase();
+        const nextFx =
+          nextCurrency === baseCurrency
+            ? 1
+            : snap.fxRateToBase && snap.fxRateToBase > 0
+            ? snap.fxRateToBase
+            : prev.currency === nextCurrency && prev.fx_rate_to_base > 0
+            ? prev.fx_rate_to_base
+            : 1;
+        return {
+          ...prev,
+          ticker: snap.ticker,
+          company_name: snap.companyName || prev.company_name,
+          currency: editingTrade ? prev.currency : nextCurrency,
+          fx_rate_to_base: editingTrade ? prev.fx_rate_to_base : nextFx,
+          sector: snap.sector || prev.sector,
+          current_price: snap.currentPrice,
+          entry_price: nextEntryPrice,
+          stop_loss_price: editingTrade
+            ? prev.stop_loss_price
+            : calcStopLossPrice(snap.currentPrice, stopLossPct),
+          market_cap_m: snap.marketCapM ?? prev.market_cap_m,
+          beta_1y: snap.beta1y ?? prev.beta_1y,
+          analyst_rating: snap.analystRating ?? prev.analyst_rating,
+          rsi_14: snap.rsi14 ?? prev.rsi_14,
+          below_3ema: snap.ema10 !== null && snap.ema21 !== null && snap.ema50 !== null
+            ? snap.below3Ema
+            : prev.below_3ema,
+          bounce_5pct_confirmed:
+            !editingTrade && !bounceManuallyOverriddenRef.current && nextBouncePct !== null
+              ? nextBouncePct >= MIN_REVERSAL_BOUNCE_PCT
+              : prev.bounce_5pct_confirmed,
+        };
+      });
     } catch (err) {
       setLookupError(err instanceof Error ? err.message : 'Ticker lookup failed');
     } finally {
@@ -268,12 +579,27 @@ export function NewTradeModal({
     }
   };
 
+  const handleSelectSuggestion = (item: MarketSearchResult) => {
+    setSearchOpen(false);
+    setSearchResults([]);
+    updateField('ticker', item.symbol);
+    void handleTickerLookup(item.symbol);
+  };
+
   const inputCls = 'glass-input w-full rounded-lg px-2.5 py-1.5 text-xs tabular-nums';
   const labelCls = 'mb-1 block text-[11px] font-medium text-[#8E8E93]';
 
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-3 backdrop-blur-md sm:p-5">
-      <div className="glass-modal flex max-h-[94vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl">
+    <div
+      className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 px-3 pb-3 pt-[calc(0.75rem+var(--titlebar-height,0px))] backdrop-blur-md sm:px-5 sm:pb-5 sm:pt-[calc(1.25rem+var(--titlebar-height,0px))]"
+      onClick={() => !saving && onClose()}
+      role="dialog"
+      aria-modal="true"
+    >
+      <div
+        className="glass-modal flex max-h-[calc(100vh-1.5rem-var(--titlebar-height,0px))] w-full max-w-6xl flex-col overflow-hidden rounded-xl sm:max-h-[calc(100vh-2.5rem-var(--titlebar-height,0px))]"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-white/[0.08] px-6 py-4">
           <div>
@@ -313,20 +639,49 @@ export function NewTradeModal({
               </div>
 
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                <div>
+                <div ref={tickerBoxRef} className="relative">
                   <label className={labelCls}>Ticker *</label>
                   <div className="flex items-center gap-1.5">
                     <input
                       type="text"
                       required
-                      placeholder="BTDR"
+                      autoComplete="off"
+                      placeholder="BTDR / IDIA"
                       value={form.ticker}
-                      onChange={(e) => updateField('ticker', e.target.value.toUpperCase())}
+                      onFocus={() => {
+                        if (searchResults.length > 0 && form.ticker.trim().length >= 2) {
+                          setSearchOpen(true);
+                        }
+                      }}
+                      onChange={(e) => {
+                        const nextVal = e.target.value.toUpperCase();
+                        updateField('ticker', nextVal);
+                        if (nextVal.trim().length >= 2) {
+                          setSearchOpen(true);
+                        } else {
+                          setSearchOpen(false);
+                          setSearchResults([]);
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (!searchOpen || searchResults.length === 0) return;
+                        if (e.key === 'ArrowDown') {
+                          e.preventDefault();
+                          setHighlightedIdx((idx) => (idx + 1) % searchResults.length);
+                        } else if (e.key === 'ArrowUp') {
+                          e.preventDefault();
+                          setHighlightedIdx((idx) => (idx - 1 + searchResults.length) % searchResults.length);
+                        } else if (e.key === 'Enter') {
+                          e.preventDefault();
+                          const chosen = searchResults[highlightedIdx] || searchResults[0];
+                          if (chosen) handleSelectSuggestion(chosen);
+                        }
+                      }}
                       className={`${inputCls} font-semibold uppercase`}
                     />
                     <button
                       type="button"
-                      onClick={handleTickerLookup}
+                      onClick={() => void handleTickerLookup()}
                       disabled={lookingUp || !form.ticker.trim()}
                       className="btn-pro-ghost shrink-0 px-2.5 py-1.5 text-[11px]"
                       title="Fetch live price, fundamentals, RSI(14) & 3-EMAs"
@@ -339,6 +694,47 @@ export function NewTradeModal({
                       <span>Lookup</span>
                     </button>
                   </div>
+
+                  {searchOpen && (searchingTickers || searchResults.length > 0) && (
+                    <div className="absolute left-0 top-full z-50 mt-1 max-h-64 min-w-[290px] overflow-y-auto rounded-lg border border-white/15 bg-[#121216]/95 p-1 shadow-2xl backdrop-blur-xl sm:min-w-[340px]">
+                      {searchingTickers && searchResults.length === 0 ? (
+                        <div className="flex items-center gap-2 px-2.5 py-2 text-[11px] text-[#8E8E93]">
+                          <RefreshCw className="h-3 w-3 animate-spin" />
+                          <span>Searching Yahoo Finance...</span>
+                        </div>
+                      ) : (
+                        searchResults.map((item, idx) => (
+                          <button
+                            key={item.symbol}
+                            type="button"
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              handleSelectSuggestion(item);
+                            }}
+                            onMouseEnter={() => setHighlightedIdx(idx)}
+                            className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
+                              idx === highlightedIdx
+                                ? 'bg-white/12 text-[#F5F5F7]'
+                                : 'text-[#D4D4D8] hover:bg-white/[0.07]'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-semibold text-[#F5F5F7]">{item.symbol}</span>
+                                <span className="rounded bg-white/[0.07] px-1 py-0.2 text-[9px] uppercase text-[#A1A1AA]">
+                                  {item.type}
+                                </span>
+                              </div>
+                              <div className="truncate text-[11px] text-[#8E8E93]">{item.name}</div>
+                            </div>
+                            {item.exchange && (
+                              <span className="shrink-0 text-[10px] text-[#636366]">{item.exchange}</span>
+                            )}
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  )}
                 </div>
                 <div className="sm:col-span-2">
                   <label className={labelCls}>Company Name</label>
@@ -365,7 +761,7 @@ export function NewTradeModal({
                 </div>
 
                 <div>
-                  <label className={labelCls}>Sector *</label>
+                  <label className={labelCls}>Sector</label>
                   <input
                     type="text"
                     placeholder="Crypto Mining / Tech"
@@ -395,36 +791,221 @@ export function NewTradeModal({
                   />
                 </div>
                 <div>
-                  <label className={labelCls}>Entry Price ($) *</label>
-                  <input
-                    type="number"
-                    step="any"
-                    required
-                    value={form.entry_price || ''}
-                    onChange={(e) => updateField('entry_price', Number(e.target.value))}
-                    className={inputCls}
-                  />
+                  <label className={labelCls}>
+                    Entry Price ({tradeCurLabel}) * {sharesLocked && <span className="text-[10px] text-[#E5B84B]">(Locked)</span>}
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      value={tradeCurrency}
+                      disabled={sharesLocked}
+                      onChange={(e) => void handleCurrencyChange(e.target.value)}
+                      className={`glass-input w-20 shrink-0 rounded-lg px-1.5 py-1.5 text-xs font-medium ${
+                        sharesLocked ? 'cursor-not-allowed opacity-60' : ''
+                      }`}
+                      aria-label="Trade currency"
+                      title="Stock's native trading currency (matches TradingView chart)"
+                    >
+                      {!SUPPORTED_CURRENCIES.includes(tradeCurrency as (typeof SUPPORTED_CURRENCIES)[number]) && (
+                        <option value={tradeCurrency}>{tradeCurrency}</option>
+                      )}
+                      {SUPPORTED_CURRENCIES.map((cur) => (
+                        <option key={cur} value={cur}>
+                          {cur}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0.0001"
+                      required
+                      disabled={sharesLocked}
+                      title={
+                        sharesLocked
+                          ? 'Locked after partial exits, buybacks, or closing to keep share & P&L history accurate'
+                          : undefined
+                      }
+                      value={form.entry_price || ''}
+                      onChange={(e) => updateField('entry_price', Number(e.target.value))}
+                      className={`${inputCls} ${sharesLocked ? 'cursor-not-allowed opacity-60' : ''}`}
+                    />
+                  </div>
                 </div>
 
                 <div className="sm:col-span-2">
-                  <div className="mb-1 flex items-center justify-between">
+                  <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
                     <label className="text-[11px] font-medium text-[#8E8E93]">
-                      Position Size ($) — <span className="text-[#D4D4D8]">{posPctOfSwing}% of 55% Pool</span>
+                      Position Size ({tradeCurLabel})
+                      {form.position_size_usd > 0 && displayedOrderFee > 0 && (
+                        <span
+                          className="ml-1 font-normal text-[#C8A86B]/80 tabular-nums"
+                          title={
+                            form.fees_estimated || !feesManuallyEdited
+                              ? `${ibkrEstimate.ruleLabel || 'Estimated IBKR commission'} — replaced by actual IBKR fee on sync`
+                              : 'Recorded commission / fees'
+                          }
+                        >
+                          (+{displayedOrderFee.toFixed(2)})
+                        </span>
+                      )}{' '}
+                      — <span className="text-[#D4D4D8]">{posPctOfSwing}% of Pool</span>
+                      {isCrossCurrency && form.position_size_usd > 0 && (
+                        <span className="ml-1 text-[#8E8E93] tabular-nums">
+                          (≈ {formatMoney(guardrails.positionSizeBaseUsd, baseCurrency, false, 0)})
+                        </span>
+                      )}
+                      {sharesLocked && <span className="ml-1 text-[10px] text-[#E5B84B]">(Locked)</span>}
                     </label>
-                    <button
-                      type="button"
-                      onClick={() => updateField('position_size_usd', guardrails.betaMaxUsd)}
-                      className="text-[11px] font-medium text-[#F5F5F7] hover:underline"
-                    >
-                      Use Beta Max (${guardrails.betaMaxUsd.toLocaleString()})
-                    </button>
+                    {!sharesLocked && (
+                      <div className="flex items-center gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => updateField('position_size_usd', guardrails.recommendedNativeUsd)}
+                          title={
+                            guardrails.recommendedLimitedBy === 'beta'
+                              ? `Capped by ${guardrails.riskPerTradePct}% Beta risk (slot target is ${formatMoney(guardrails.slotTargetUsd, baseCurrency, false, 0)})`
+                              : guardrails.recommendedLimitedBy === 'cash'
+                              ? `Swing pool currently has ${formatMoney(0, baseCurrency, false, 0)} open cash left`
+                              : guardrails.slotsExceeded
+                              ? `Already at ${guardrails.activeRealCount}/${guardrails.targetSimultaneousStocks} simultaneous stocks`
+                              : `Remaining pool ÷ ${guardrails.remainingSlots} open slot(s) for ${guardrails.targetSimultaneousStocks} simultaneous stocks`
+                          }
+                          className="text-[11px] font-medium text-[#30D158] hover:underline"
+                        >
+                          Use Target ({formatMoney(guardrails.recommendedNativeUsd, tradeCurrency, false, 0)})
+                        </button>
+                        {guardrails.betaMaxNativeUsd > guardrails.recommendedNativeUsd && (
+                          <button
+                            type="button"
+                            onClick={() => updateField('position_size_usd', guardrails.betaMaxNativeUsd)}
+                            title={`Max single position allowed by ${guardrails.riskPerTradePct}% Beta risk`}
+                            className="text-[11px] font-medium text-[#A1A1AA] hover:text-[#F5F5F7] hover:underline"
+                          >
+                            Beta Max ({formatMoney(guardrails.betaMaxNativeUsd, tradeCurrency, false, 0)})
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                   <input
                     type="number"
-                    step="10"
+                    step="any"
+                    min="0.01"
                     required
+                    disabled={sharesLocked}
+                    title={
+                      sharesLocked
+                        ? 'Locked after partial exits, buybacks, or closing to keep share & P&L history accurate'
+                        : undefined
+                    }
                     value={form.position_size_usd || ''}
                     onChange={(e) => updateField('position_size_usd', Number(e.target.value))}
+                    className={`${inputCls} ${sharesLocked ? 'cursor-not-allowed opacity-60' : ''}`}
+                  />
+                </div>
+
+                <div>
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <label className="text-[11px] font-medium text-[#8E8E93]">
+                      Planned Entry ({tradeCurLabel}, Optional)
+                    </label>
+                    {form.planned_entry_price && form.planned_entry_price > 0 && form.entry_price > 0 && (() => {
+                      const slipPct = ((form.entry_price - form.planned_entry_price) / form.planned_entry_price) * 100;
+                      return (
+                        <span
+                          className={`text-[10px] font-medium tabular-nums ${
+                            slipPct > 0.05 ? 'text-[#E5B84B]' : slipPct < -0.05 ? 'text-[#30D158]' : 'text-[#8E8E93]'
+                          }`}
+                        >
+                          {slipPct >= 0 ? `+${slipPct.toFixed(2)}% slip` : `${slipPct.toFixed(2)}% better`}
+                        </span>
+                      );
+                    })()}
+                  </div>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    placeholder="e.g. target L3 entry"
+                    value={form.planned_entry_price ?? ''}
+                    onChange={(e) =>
+                      updateField('planned_entry_price', e.target.value === '' ? null : Number(e.target.value))
+                    }
+                    className={inputCls}
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex flex-wrap items-center justify-between gap-1.5">
+                    <div className="flex items-center gap-1.5">
+                      <label className="text-[11px] font-medium text-[#8E8E93]">
+                        Commissions / Fees ({tradeCurLabel})
+                      </label>
+                      {editingTrade?.ibkr_source && !form.fees_estimated ? (
+                        <span
+                          className="rounded border border-[#30D158]/25 bg-[#30D158]/10 px-1 py-0.2 text-[9px] font-medium text-[#30D158]"
+                          title="Synced from IBKR Flex — IBKR takes priority over estimates"
+                        >
+                          IBKR
+                        </span>
+                      ) : form.fees_estimated ? (
+                        <span
+                          className="rounded border border-[#C8A86B]/25 bg-[#C8A86B]/10 px-1 py-0.2 text-[9px] font-medium text-[#C8A86B]/85"
+                          title={ibkrEstimate.ruleLabel || 'Estimated IBKR commission — IBKR Flex sync replaces this'}
+                        >
+                          est.
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="flex items-center gap-1.5 text-[10px]">
+                      {feesManuallyEdited && ibkrEstimate.fee > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFeesManuallyEdited(false);
+                            setForm((prev) => ({
+                              ...prev,
+                              fees_usd: ibkrEstimate.fee,
+                              fees_estimated: true,
+                            }));
+                          }}
+                          className="text-[#C8A86B]/85 hover:underline"
+                        >
+                          Use est. ({ibkrEstimate.fee.toFixed(2)})
+                        </button>
+                      )}
+                      <div className="inline-flex rounded border border-white/[0.08] bg-white/[0.03] p-0.5">
+                        {(['tiered', 'fixed'] as const).map((plan) => (
+                          <button
+                            key={plan}
+                            type="button"
+                            onClick={() => handlePlanChange(plan)}
+                            className={`rounded px-1.5 py-0.2 capitalize transition-colors ${
+                              ibkrPlan === plan
+                                ? 'bg-white/[0.12] text-[#F5F5F7]'
+                                : 'text-[#8E8E93] hover:text-[#D4D4D8]'
+                            }`}
+                          >
+                            {plan}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    placeholder="0.00"
+                    value={form.fees_usd || ''}
+                    onChange={(e) => {
+                      const val = e.target.value === '' ? 0 : Math.max(0, Number(e.target.value));
+                      setFeesManuallyEdited(true);
+                      setForm((prev) => ({
+                        ...prev,
+                        fees_usd: val,
+                        fees_estimated: false,
+                      }));
+                    }}
                     className={inputCls}
                   />
                 </div>
@@ -433,7 +1014,8 @@ export function NewTradeModal({
                   <label className={labelCls}>Market Cap ($M)</label>
                   <input
                     type="number"
-                    step="10"
+                    step="any"
+                    min="0"
                     value={form.market_cap_m || ''}
                     onChange={(e) => updateField('market_cap_m', Number(e.target.value))}
                     className={inputCls}
@@ -443,7 +1025,8 @@ export function NewTradeModal({
                   <label className={labelCls}>1-Year Beta</label>
                   <input
                     type="number"
-                    step="0.01"
+                    step="any"
+                    min="0"
                     value={form.beta_1y || ''}
                     onChange={(e) => updateField('beta_1y', Number(e.target.value))}
                     className={inputCls}
@@ -467,7 +1050,9 @@ export function NewTradeModal({
                   <label className={labelCls}>RSI (14)</label>
                   <input
                     type="number"
-                    step="0.5"
+                    step="any"
+                    min="0"
+                    max="100"
                     value={form.rsi_14 || ''}
                     onChange={(e) => updateField('rsi_14', Number(e.target.value))}
                     className={inputCls}
@@ -515,11 +1100,47 @@ export function NewTradeModal({
                 </div>
               )}
 
+              {isCrossCurrency && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.1] bg-white/[0.03] px-3.5 py-2 text-[11px] tabular-nums">
+                  <div className="flex flex-wrap items-center gap-2 text-[#D4D4D8]">
+                    <span className="font-medium text-[#F5F5F7]">
+                      FX Conversion ({tradeCurrency} → {baseCurrency}):
+                    </span>
+                    <span className="text-[#8E8E93]">1 {tradeCurrency} =</span>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0.0001"
+                      value={form.fx_rate_to_base || ''}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v) && v >= 0) {
+                          updateField('fx_rate_to_base', v);
+                        }
+                      }}
+                      className="glass-input w-24 rounded-md px-2 py-0.5 text-xs tabular-nums"
+                      aria-label="FX rate to portfolio base currency"
+                    />
+                    <span className="text-[#8E8E93]">{baseCurrency}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleRefreshFx()}
+                    disabled={fetchingFx}
+                    className="btn-pro-ghost px-2 py-0.5 text-[10px]"
+                    title="Refresh live FX rate from Yahoo Finance"
+                  >
+                    <RefreshCw className={`h-2.5 w-2.5 ${fetchingFx ? 'animate-spin' : ''}`} />
+                    {fetchingFx ? 'Updating FX...' : 'Live FX'}
+                  </button>
+                </div>
+              )}
+
               {snapshot && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-black/35 px-3.5 py-2 text-[11px] tabular-nums">
                   <div className="flex flex-wrap items-center gap-2.5">
                     <span className="font-semibold text-[#F5F5F7]">
-                      {snapshot.ticker} · {snapshot.currency} {snapshot.currentPrice.toFixed(2)}
+                      {snapshot.ticker} · {formatPrice(snapshot.currentPrice, snapshot.currency)}
                     </span>
                     <span className="text-[#8E8E93]">
                       RSI(14): <strong className="text-[#D4D4D8]">{snapshot.rsi14 ?? '—'}</strong>
@@ -527,9 +1148,9 @@ export function NewTradeModal({
                     <span className="text-[#8E8E93]">
                       EMAs:{' '}
                       <strong className="text-[#D4D4D8]">
-                        {snapshot.ema10 ? `$${snapshot.ema10.toFixed(2)}` : '—'} /{' '}
-                        {snapshot.ema21 ? `$${snapshot.ema21.toFixed(2)}` : '—'} /{' '}
-                        {snapshot.ema50 ? `$${snapshot.ema50.toFixed(2)}` : '—'}
+                        {snapshot.ema10 ? formatPrice(snapshot.ema10, snapshot.currency) : '—'} /{' '}
+                        {snapshot.ema21 ? formatPrice(snapshot.ema21, snapshot.currency) : '—'} /{' '}
+                        {snapshot.ema50 ? formatPrice(snapshot.ema50, snapshot.currency) : '—'}
                       </strong>
                     </span>
                   </div>
@@ -592,9 +1213,15 @@ export function NewTradeModal({
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div>
                   <label className={labelCls}>
-                    Local Bearish Low ($){' '}
+                    Local Bearish Low ({tradeCurLabel}){' '}
                     {guardrails.computedBouncePct !== null && (
-                      <span className={guardrails.computedBouncePct >= 5 ? 'text-[#30D158]' : 'text-[#FF453A]'}>
+                      <span
+                        className={
+                          guardrails.computedBouncePct >= MIN_REVERSAL_BOUNCE_PCT
+                            ? 'text-[#30D158]'
+                            : 'text-[#FF453A]'
+                        }
+                      >
                         ({guardrails.computedBouncePct >= 0 ? '+' : ''}
                         {guardrails.computedBouncePct}%)
                       </span>
@@ -642,7 +1269,7 @@ export function NewTradeModal({
                     onChange={(e) => updateField('ltf_confluence', e.target.checked)}
                     className="accent-white"
                   />
-                  <span>Green LTF Confluence</span>
+                  <span>LTF Confluence</span>
                 </label>
                 <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-white/10 bg-black/35 px-2.5 py-2 text-[11px] text-[#D4D4D8]">
                   <input
@@ -743,7 +1370,7 @@ export function NewTradeModal({
                   </select>
                 </div>
                 <div>
-                  <label className={labelCls}>VRVP POC Magnet ($)</label>
+                  <label className={labelCls}>VRVP POC Magnet ({tradeCurLabel})</label>
                   <input
                     type="number"
                     step="any"
@@ -756,26 +1383,50 @@ export function NewTradeModal({
                   />
                 </div>
                 <div>
-                  <div className="mb-1 flex items-center justify-between">
-                    <label className="text-[11px] font-medium text-[#8E8E93]">Hard Stop-Loss ($)</label>
+                  <div className="mb-1 flex items-center justify-between gap-1.5 whitespace-nowrap">
+                    <label className="text-[11px] font-medium text-[#8E8E93]">
+                      Hard Stop{' '}
+                      <span className="tabular-nums text-[#FF453A]">
+                        (
+                        {displayedStopLossPct >= 0
+                          ? `-${displayedStopLossPct}%`
+                          : `+${Math.abs(displayedStopLossPct)}%`}
+                        )
+                      </span>
+                    </label>
                     <button
                       type="button"
-                      onClick={() =>
-                        form.entry_price > 0 &&
-                        updateField('stop_loss_price', Number((form.entry_price * 0.95).toFixed(2)))
-                      }
-                      className="text-[11px] text-[#FF453A] hover:underline"
+                      onClick={() => handleStopLossPctChange(guardrails.betaStopPct)}
+                      className="shrink-0 text-[11px] font-medium tabular-nums text-[#F5F5F7] hover:underline"
+                      title={`Snap stop-loss slider to Beta-scaled stop (-${guardrails.betaStopPct}%) for 1Y Beta ${form.beta_1y.toFixed(2)}`}
                     >
-                      Set -5%
+                      Beta (-{guardrails.betaStopPct}%)
                     </button>
                   </div>
                   <input
                     type="number"
                     step="any"
                     value={form.stop_loss_price || ''}
-                    onChange={(e) => updateField('stop_loss_price', Number(e.target.value))}
+                    onChange={(e) => handleStopLossPriceChange(Number(e.target.value))}
                     className={inputCls}
                   />
+                  <input
+                    type="range"
+                    min={MIN_STOP_LOSS_PCT}
+                    max={MAX_STOP_LOSS_PCT}
+                    step={0.5}
+                    value={stopLossPct}
+                    onChange={(e) => handleStopLossPctChange(Number(e.target.value))}
+                    aria-label="Stop-loss percentage"
+                    className="mt-1.5 w-full accent-white"
+                  />
+                  <div className="flex justify-between text-[10px] tabular-nums text-[#636366]">
+                    <span>-{MIN_STOP_LOSS_PCT}% (Tight)</span>
+                    <span className="text-[#8E8E93]">
+                      -{(MIN_STOP_LOSS_PCT + MAX_STOP_LOSS_PCT) / 2}%
+                    </span>
+                    <span>-{MAX_STOP_LOSS_PCT}% (Wide)</span>
+                  </div>
                 </div>
               </div>
 
@@ -820,7 +1471,7 @@ export function NewTradeModal({
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div>
-                  <label className={labelCls}>Indicative TP Safe Zone ($ — Red Dashed)</label>
+                  <label className={labelCls}>Indicative TP Safe Zone ({tradeCurLabel})</label>
                   <input
                     type="number"
                     step="any"
@@ -833,7 +1484,7 @@ export function NewTradeModal({
                   />
                 </div>
                 <div>
-                  <label className={labelCls}>Indicative TP Max Zone ($ — Yellow H1-H2)</label>
+                  <label className={labelCls}>Indicative TP Max Zone ({tradeCurLabel} — H1-H2)</label>
                   <input
                     type="number"
                     step="any"
@@ -846,7 +1497,7 @@ export function NewTradeModal({
                   />
                 </div>
                 <div>
-                  <label className={labelCls}>Secondary LTF Catch Line ($ — Optional)</label>
+                  <label className={labelCls}>Secondary LTF Catch Line ({tradeCurLabel} — Optional)</label>
                   <input
                     type="number"
                     step="any"
@@ -859,42 +1510,6 @@ export function NewTradeModal({
                   />
                 </div>
               </div>
-
-              {lookupError && (
-                <div className="rounded-lg border border-[#FF453A]/35 bg-[#FF453A]/10 px-3 py-2 text-[11px] text-[#FF6961]">
-                  {lookupError}
-                </div>
-              )}
-
-              {snapshot && (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-black/35 px-3.5 py-2 text-[11px] tabular-nums">
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <span className="font-semibold text-[#F5F5F7]">
-                      {snapshot.ticker} · {snapshot.currency} {snapshot.currentPrice.toFixed(2)}
-                    </span>
-                    <span className="text-[#8E8E93]">
-                      RSI(14): <strong className="text-[#D4D4D8]">{snapshot.rsi14 ?? '—'}</strong>
-                    </span>
-                    <span className="text-[#8E8E93]">
-                      EMAs:{' '}
-                      <strong className="text-[#D4D4D8]">
-                        {snapshot.ema10 ? `$${snapshot.ema10.toFixed(2)}` : '—'} /{' '}
-                        {snapshot.ema21 ? `$${snapshot.ema21.toFixed(2)}` : '—'} /{' '}
-                        {snapshot.ema50 ? `$${snapshot.ema50.toFixed(2)}` : '—'}
-                      </strong>
-                    </span>
-                  </div>
-                  <span
-                    className={`rounded border px-2 py-0.5 text-[10px] font-medium ${
-                      snapshot.below3Ema
-                        ? 'border-[#30D158]/30 bg-[#30D158]/10 text-[#30D158]'
-                        : 'border-white/[0.08] bg-white/[0.04] text-[#8E8E93]'
-                    }`}
-                  >
-                    {snapshot.below3Ema ? 'Below {10}/{21}/{50} EMAs' : 'Above ≥1 EMA'}
-                  </span>
-                </div>
-              )}
             </section>
 
             {/* Block 4: DD Notes & TradingView Screenshots */}
@@ -1004,38 +1619,161 @@ export function NewTradeModal({
                 </div>
                 <div className="mt-3 grid grid-cols-2 gap-2 text-[11px] tabular-nums">
                   <div className="rounded-lg border border-white/[0.07] bg-black/35 px-2.5 py-2">
-                    <div className="text-[#8E8E93]">Planned Risk (-5% Stop)</div>
+                    <div className="text-[#8E8E93]">Planned Risk (Hard Stop)</div>
                     <div className="font-semibold text-[#FF453A]">
-                      -{formatUsd(guardrails.plannedRiskUsd)} ({guardrails.plannedRiskPct}%)
+                      -{formatMoney(guardrails.plannedRiskUsd, tradeCurrency)} ({displayedStopLossPct}%)
+                    </div>
+                    <div className="text-[10px] text-[#8E8E93]">
+                      {guardrails.plannedPoolRiskPct}% of pool (max {guardrails.riskPerTradePct}%)
                     </div>
                   </div>
                   <div className="rounded-lg border border-white/[0.07] bg-black/35 px-2.5 py-2">
-                    <div className="text-[#8E8E93]">Beta Max Size</div>
-                    <div className="font-semibold text-[#F5F5F7]">
-                      {guardrails.betaMaxPct}% (${guardrails.betaMaxUsd.toLocaleString()})
+                    <div className="text-[#8E8E93]">Planned Gain (TP)</div>
+                    {guardrails.plannedGainSafe && guardrails.plannedGainMax ? (
+                      <>
+                        <div
+                          className={`font-semibold ${
+                            guardrails.plannedGainSafe.usd >= 0 ? 'text-[#30D158]' : 'text-[#FF453A]'
+                          }`}
+                        >
+                          Safe: {formatMoney(guardrails.plannedGainSafe.usd, tradeCurrency, true)} (
+                          {guardrails.plannedGainSafe.pct >= 0 ? '+' : ''}
+                          {guardrails.plannedGainSafe.pct}%)
+                        </div>
+                        <div
+                          className={`text-[10px] font-medium ${
+                            guardrails.plannedGainMax.usd >= 0 ? 'text-[#30D158]/85' : 'text-[#FF453A]/85'
+                          }`}
+                        >
+                          Max: {formatMoney(guardrails.plannedGainMax.usd, tradeCurrency, true)} (
+                          {guardrails.plannedGainMax.pct >= 0 ? '+' : ''}
+                          {guardrails.plannedGainMax.pct}%)
+                        </div>
+                      </>
+                    ) : guardrails.plannedGainSafe || guardrails.plannedGainMax ? (
+                      (() => {
+                        const gain = (guardrails.plannedGainSafe || guardrails.plannedGainMax)!;
+                        const label = guardrails.plannedGainSafe ? 'TP Safe' : 'TP Max';
+                        return (
+                          <>
+                            <div
+                              className={`font-semibold ${
+                                gain.usd >= 0 ? 'text-[#30D158]' : 'text-[#FF453A]'
+                              }`}
+                            >
+                              {formatMoney(gain.usd, tradeCurrency, true)} ({gain.pct >= 0 ? '+' : ''}
+                              {gain.pct}%)
+                            </div>
+                            <div className="text-[10px] text-[#8E8E93]">
+                              {gain.poolPct >= 0 ? '+' : ''}
+                              {gain.poolPct}% of pool · {label}
+                            </div>
+                          </>
+                        );
+                      })()
+                    ) : (
+                      <>
+                        <div className="font-semibold text-[#636366]">—</div>
+                        <div className="text-[10px] text-[#8E8E93]">Enter TP Safe or Max</div>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {/* Target & Beta Max Size Summary */}
+                <div className="mt-2 space-y-1 rounded-lg border border-white/[0.07] bg-black/35 px-2.5 py-2 text-[11px] tabular-nums">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <span className="text-[#8E8E93]">
+                        Target Size (Slot{' '}
+                        {Math.min(guardrails.activeRealCount + 1, guardrails.targetSimultaneousStocks)}/
+                        {guardrails.targetSimultaneousStocks}):{' '}
+                      </span>
+                      <span className="font-semibold text-[#30D158]">
+                        {guardrails.recommendedPct}% ({formatMoney(guardrails.recommendedUsd, baseCurrency, false, 0)})
+                      </span>
                     </div>
+                    <span className="rounded border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 text-[10px] text-[#A1A1AA]">
+                      {guardrails.recommendedLimitedBy === 'cash'
+                        ? 'Pool fully deployed'
+                        : guardrails.slotsExceeded
+                        ? '0 open slots'
+                        : guardrails.recommendedLimitedBy === 'beta'
+                        ? 'Beta-capped'
+                        : `Pool ÷ ${guardrails.remainingSlots} open ${
+                            guardrails.remainingSlots === 1 ? 'slot' : 'slots'
+                          }`}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-[10px] text-[#8E8E93]">
+                    <span>
+                      Beta Max ({guardrails.riskPerTradePct}% Risk):{' '}
+                      <strong className="text-[#D4D4D8]">
+                        {guardrails.betaMaxPct}% ({formatMoney(guardrails.betaMaxUsd, baseCurrency, false, 0)})
+                      </strong>
+                    </span>
+                    <span>Beta Stop: -{guardrails.betaStopPct}%</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-[10px] text-[#8E8E93] tabular-nums">
+                    <span>
+                      Proj. Swing Beta:{' '}
+                      <strong className="text-[#D4D4D8]">{guardrails.projectedSwingBeta.toFixed(2)}x</strong>
+                    </span>
+                    <span>
+                      Combined Stop Risk:{' '}
+                      <strong className={guardrails.projectedOpenRiskExceeded ? 'text-[#E5B84B]' : 'text-[#D4D4D8]'}>
+                        {guardrails.projectedOpenRiskPct}% / {guardrails.maxOpenRiskPct}%
+                      </strong>
+                    </span>
                   </div>
                 </div>
 
                 {/* Indicative R:R Targets */}
                 <div className="mt-2 grid grid-cols-3 gap-1.5 text-center text-[11px] tabular-nums">
-                  <div className="rounded-lg border border-white/[0.07] bg-black/35 py-1.5">
+                  <div className="rounded-lg border border-white/[0.07] bg-black/35 px-1 py-1.5">
                     <div className="text-[10px] text-[#8E8E93]">R:R to POC</div>
                     <div className="font-semibold text-[#F5F5F7]">
                       {guardrails.rrToPoc !== null ? `${guardrails.rrToPoc}R` : '—'}
                     </div>
+                    {guardrails.plannedGainPoc && (
+                      <div
+                        className={`text-[10px] ${
+                          guardrails.plannedGainPoc.usd >= 0 ? 'text-[#A1A1AA]' : 'text-[#FF453A]'
+                        }`}
+                      >
+                        {formatMoney(guardrails.plannedGainPoc.usd, tradeCurrency, true)}
+                      </div>
+                    )}
                   </div>
-                  <div className="rounded-lg border border-white/[0.07] bg-black/35 py-1.5">
+                  <div className="rounded-lg border border-white/[0.07] bg-black/35 px-1 py-1.5">
                     <div className="text-[10px] text-[#8E8E93]">TP Safe (Ind.)</div>
                     <div className="font-semibold text-[#30D158]">
                       {guardrails.rrToSafe !== null ? `${guardrails.rrToSafe}R` : '—'}
                     </div>
+                    {guardrails.plannedGainSafe && (
+                      <div
+                        className={`text-[10px] ${
+                          guardrails.plannedGainSafe.usd >= 0 ? 'text-[#30D158]/85' : 'text-[#FF453A]'
+                        }`}
+                      >
+                        {formatMoney(guardrails.plannedGainSafe.usd, tradeCurrency, true)}
+                      </div>
+                    )}
                   </div>
-                  <div className="rounded-lg border border-white/[0.07] bg-black/35 py-1.5">
+                  <div className="rounded-lg border border-white/[0.07] bg-black/35 px-1 py-1.5">
                     <div className="text-[10px] text-[#8E8E93]">TP Max (Ind.)</div>
                     <div className="font-semibold text-[#30D158]">
                       {guardrails.rrToMax !== null ? `${guardrails.rrToMax}R` : '—'}
                     </div>
+                    {guardrails.plannedGainMax && (
+                      <div
+                        className={`text-[10px] ${
+                          guardrails.plannedGainMax.usd >= 0 ? 'text-[#30D158]/85' : 'text-[#FF453A]'
+                        }`}
+                      >
+                        {formatMoney(guardrails.plannedGainMax.usd, tradeCurrency, true)}
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>

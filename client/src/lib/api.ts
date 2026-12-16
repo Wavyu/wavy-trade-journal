@@ -1,7 +1,14 @@
 import type {
+  BackupLimits,
+  BenchmarkHistoryResponse,
+  CsvBrokerHint,
+  CsvImportCommitResponse,
+  CsvImportPreviewResponse,
+  FxRateResponse,
   IbkrConfigStatus,
   IbkrSyncResult,
   MarketRefreshResult,
+  MarketSearchResult,
   MarketSnapshot,
   MonthlyNote,
   PortfolioSummary,
@@ -9,10 +16,22 @@ import type {
   TradeFormData,
 } from '../types/trading';
 
+export interface UiPreferences {
+  blurPortfolio: boolean;
+  blurPnl: boolean;
+  themeMode: 'dark' | 'light' | 'system';
+  backgroundMode: 'default' | 'custom';
+  backgroundSoftBlur: boolean;
+  backgroundImagePath: string | null;
+  backgroundImageName: string | null;
+  panelOpacity: number;
+}
+
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  const { headers: customHeaders, ...restOptions } = options || {};
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(options?.headers || {}) },
-    ...options,
+    ...restOptions,
+    headers: { 'Content-Type': 'application/json', ...(customHeaders || {}) },
   });
   if (!res.ok) {
     const text = await res.text();
@@ -32,10 +51,15 @@ export const api = {
   getPortfolio: () => request<PortfolioSummary>('/api/portfolio'),
   updatePortfolioConfig: (data: {
     total_capital?: number;
+    base_currency?: string;
     swing_target_pct?: number;
     etf_target_pct?: number;
     cash_target_pct?: number;
     base_max_pos_pct?: number;
+    swing_risk_per_trade_pct?: number;
+    target_simultaneous_stocks?: number;
+    benchmark_ticker?: string;
+    max_open_risk_pct?: number;
     onboarding_completed?: boolean;
   }) =>
     request<PortfolioSummary>('/api/portfolio/config', {
@@ -43,7 +67,16 @@ export const api = {
       body: JSON.stringify(data),
     }),
 
-  addEtf: (data: { ticker: string; name: string; shares: number; avg_cost: number; value_usd: number; notes?: string }) =>
+  addEtf: (data: {
+    ticker: string;
+    name: string;
+    currency?: string;
+    fx_rate_to_base?: number;
+    shares: number;
+    avg_cost: number;
+    value_usd: number;
+    notes?: string;
+  }) =>
     request<PortfolioSummary>('/api/portfolio/etfs', {
       method: 'POST',
       body: JSON.stringify(data),
@@ -51,7 +84,16 @@ export const api = {
 
   updateEtf: (
     id: number,
-    data: Partial<{ ticker: string; name: string; shares: number; avg_cost: number; value_usd: number; notes: string }>
+    data: Partial<{
+      ticker: string;
+      name: string;
+      currency: string;
+      fx_rate_to_base: number;
+      shares: number;
+      avg_cost: number;
+      value_usd: number;
+      notes: string;
+    }>
   ) =>
     request<PortfolioSummary>(`/api/portfolio/etfs/${id}`, {
       method: 'PUT',
@@ -80,7 +122,7 @@ export const api = {
 
   partialExit: (
     id: number,
-    data: { execution_date: string; price: number; pct_of_remaining: number; notes?: string }
+    data: { execution_date: string; price: number; pct_of_remaining: number; fees_usd?: number; fees_estimated?: boolean; notes?: string }
   ) =>
     request<Trade>(`/api/trades/${id}/partial-exit`, {
       method: 'POST',
@@ -89,7 +131,7 @@ export const api = {
 
   emaBuyback: (
     id: number,
-    data: { execution_date: string; price: number; amount_usd: number; ema_level: string; notes?: string }
+    data: { execution_date: string; price: number; amount_usd: number; ema_level: string; fees_usd?: number; fees_estimated?: boolean; notes?: string }
   ) =>
     request<Trade>(`/api/trades/${id}/buyback`, {
       method: 'POST',
@@ -106,6 +148,8 @@ export const api = {
       reversed_after_exit: boolean;
       lessons_learned: string;
       exit_chart_path?: string | null;
+      exit_fees_usd?: number;
+      fees_estimated?: boolean;
     }
   ) =>
     request<Trade>(`/api/trades/${id}/close`, {
@@ -119,11 +163,28 @@ export const api = {
       body: JSON.stringify({ dataUrl, filename }),
     }),
 
-  importBackup: (payload: unknown) =>
-    request<{ imported: boolean; trades: number }>('/api/backup/import', {
+  getBackupLimits: () => request<BackupLimits>('/api/backup/limits'),
+
+  checkBackupExport: () =>
+    request<{ ok: boolean; totalBytes: number; maxBackupBytes: number; imageCount: number }>(
+      '/api/backup/export?check=1'
+    ),
+
+  importBackup: (fileOrPayload: File | unknown) => {
+    if (fileOrPayload instanceof File) {
+      const lower = fileOrPayload.name.toLowerCase();
+      const isNdjson = lower.endsWith('.ndjson') || lower.endsWith('.jsonl');
+      return request<{ imported: boolean; trades: number; images?: number }>('/api/backup/import', {
+        method: 'POST',
+        headers: { 'Content-Type': isNdjson ? 'application/x-ndjson' : 'application/json' },
+        body: fileOrPayload,
+      });
+    }
+    return request<{ imported: boolean; trades: number; images?: number }>('/api/backup/import', {
       method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+      body: JSON.stringify(fileOrPayload),
+    });
+  },
 
   loadDemo: () => request<{ loaded: boolean }>('/api/backup/load-demo', { method: 'POST' }),
 
@@ -172,6 +233,23 @@ export const api = {
       body: JSON.stringify(data),
     }),
 
+  getBenchmarkHistory: (params?: { ticker?: string; from?: string; to?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.ticker) qs.set('ticker', params.ticker);
+    if (params?.from) qs.set('from', params.from);
+    if (params?.to) qs.set('to', params.to);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<BenchmarkHistoryResponse>(`/api/market/benchmark${suffix}`);
+  },
+
+  getFxRate: (from: string, to?: string) =>
+    request<FxRateResponse>(
+      `/api/market/fx?from=${encodeURIComponent(from)}${to ? `&to=${encodeURIComponent(to)}` : ''}`
+    ),
+
+  searchTickers: (q: string) =>
+    request<{ results: MarketSearchResult[] }>(`/api/market/search?q=${encodeURIComponent(q)}`),
+
   lookupTicker: (ticker: string) =>
     request<MarketSnapshot>(`/api/market/lookup?ticker=${encodeURIComponent(ticker)}`),
 
@@ -186,5 +264,50 @@ export const api = {
     request<MonthlyNote>(`/api/monthly-notes/${encodeURIComponent(monthKey)}`, {
       method: 'PUT',
       body: JSON.stringify({ content }),
+    }),
+
+  getPreferences: () => request<UiPreferences>('/api/preferences'),
+
+  updatePreferences: (
+    data: Partial<
+      Pick<
+        UiPreferences,
+        'blurPortfolio' | 'blurPnl' | 'themeMode' | 'backgroundMode' | 'backgroundSoftBlur' | 'panelOpacity'
+      >
+    >
+  ) =>
+    request<UiPreferences>('/api/preferences', {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+
+  uploadBackgroundImage: (file: File) =>
+    request<UiPreferences>('/api/preferences/background', {
+      method: 'POST',
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+        'X-Filename': encodeURIComponent(file.name || 'background'),
+      },
+      body: file,
+    }),
+
+  deleteBackgroundImage: () =>
+    request<UiPreferences>('/api/preferences/background', { method: 'DELETE' }),
+
+  previewCsvImport: (data: {
+    csvText: string;
+    brokerHint?: CsvBrokerHint;
+    columnMap?: Record<string, string>;
+    resolveOnline?: boolean;
+  }) =>
+    request<CsvImportPreviewResponse>('/api/import/csv/preview', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  commitCsvImport: (trades: CsvImportPreviewResponse['trades']) =>
+    request<CsvImportCommitResponse>('/api/import/csv/commit', {
+      method: 'POST',
+      body: JSON.stringify({ trades }),
     }),
 };
