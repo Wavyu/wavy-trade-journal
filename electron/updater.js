@@ -2,32 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { app, ipcMain } from 'electron';
 import electronUpdater from 'electron-updater';
+import { isUpdaterConfigured } from './updaterConfig.js';
 
 const { autoUpdater } = electronUpdater;
-
-function isUpdaterConfigured(rootDir) {
-  if (!app.isPackaged) {
-    return { ok: false, reason: 'Auto-updates only run in packaged builds.' };
-  }
-  try {
-    const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
-    const publishList = Array.isArray(pkg?.build?.publish)
-      ? pkg.build.publish
-      : pkg?.build?.publish
-        ? [pkg.build.publish]
-        : [];
-    const first = publishList[0];
-    if (!first || !first.owner || first.owner === 'YOUR_GITHUB_USERNAME') {
-      return {
-        ok: false,
-        reason: 'GitHub release repo not configured yet (see RELEASE_GUIDE.md).',
-      };
-    }
-    return { ok: true, reason: '' };
-  } catch {
-    return { ok: false, reason: 'Could not read updater configuration.' };
-  }
-}
 
 export function initUpdater({ getMainWindow, rootDir, dataDir }) {
   let state = { status: 'idle' };
@@ -49,7 +26,10 @@ export function initUpdater({ getMainWindow, rootDir, dataDir }) {
     }
   };
 
-  const configCheck = isUpdaterConfigured(rootDir);
+  const configCheck = isUpdaterConfigured(rootDir, {
+    isPackaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+  });
   if (!configCheck.ok) {
     state = { status: 'disabled', message: configCheck.reason };
   } else {
@@ -116,10 +96,14 @@ export function initUpdater({ getMainWindow, rootDir, dataDir }) {
   });
 
   if (configCheck.ok) {
-    setTimeout(() => {
+    const runBackgroundCheck = () => {
+      if (state.status === 'downloading' || state.status === 'downloaded') return;
       autoUpdater.checkForUpdates().catch((err) => {
         writeLog(`Background check skipped: ${err?.message || String(err)}`);
       });
-    }, 5000);
+    };
+    setTimeout(runBackgroundCheck, 5000);
+    const interval = setInterval(runBackgroundCheck, 4 * 60 * 60 * 1000);
+    if (typeof interval.unref === 'function') interval.unref();
   }
 }
