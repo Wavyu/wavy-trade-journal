@@ -1,6 +1,6 @@
 {
   "name": "wavy-trade-journal",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "type": "module",
   "main": "electron/main.js",
@@ -18,7 +18,7 @@
     "dist:win": "npm run build && npx electron-builder --win nsis",
     "dist:win:dir": "npm run build && npx electron-builder --win --dir",
     "dist:win:usb": "npm run build && npx electron-builder --win --dir && node scripts/build-usb.mjs",
-    "dist:mac": "npm run build && npx electron-builder --mac dmg zip",
+    "dist:mac": "npm run build && npx electron-builder --mac dmg zip --arm64 --x64",
     "dist:mac:dir": "npm run build && npx electron-builder --mac --dir"
   },
   "dependencies": {

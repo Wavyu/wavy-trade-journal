@@ -77,7 +77,7 @@ jobs:
           # Unsigned build by default. If you later add an Apple Developer ID certificate,
           # remove this line and supply CSC_LINK / CSC_KEY_PASSWORD secrets instead.
           CSC_IDENTITY_AUTO_DISCOVERY: false
-        run: npx electron-builder --mac dmg zip --publish never
+        run: npx electron-builder --mac dmg zip --arm64 --x64 --publish never
 
       - name: Verify macOS release artifacts
         shell: bash
