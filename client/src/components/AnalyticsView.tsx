@@ -19,7 +19,7 @@ import {
   YAxis,
   ZAxis,
 } from 'recharts';
-import { Award, Clock, Compass, Receipt, RotateCcw, Target, TrendingUp } from 'lucide-react';
+import { Award, ClipboardCheck, Clock, Compass, Landmark, Receipt, RotateCcw, Target, TrendingUp } from 'lucide-react';
 import { api } from '../lib/api';
 import { getBlurClass, usePrivacy } from '../lib/privacy';
 import {
@@ -40,6 +40,7 @@ import {
   formatPct,
   getCurrencyPrefix,
   getCurrencyShortLabel,
+  summarizeProcessOutcomes,
   toBaseAmount,
 } from '../lib/strategy';
 import {
@@ -57,7 +58,10 @@ interface AnalyticsViewProps {
   portfolio: PortfolioSummary | null;
   showExamples?: boolean;
   onToggleExamples?: () => void;
+  showPaperTrades?: boolean;
+  onTogglePaperTrades?: () => void;
   isActiveTab?: boolean;
+  onOpenVaudTax?: () => void;
 }
 
 const TOOLTIP_STYLE = {
@@ -439,7 +443,10 @@ export function AnalyticsView({
   portfolio,
   showExamples: controlledShowExamples,
   onToggleExamples,
+  showPaperTrades: controlledShowPaperTrades,
+  onTogglePaperTrades,
   isActiveTab = true,
+  onOpenVaudTax,
 }: AnalyticsViewProps) {
   const { blurPortfolio, blurPnl } = usePrivacy();
   const baseCurrency = portfolio?.metrics.baseCurrency || portfolio?.config.base_currency || 'USD';
@@ -450,6 +457,10 @@ export function AnalyticsView({
   const [localIncludeDemoPreview, setLocalIncludeDemoPreview] = useState(false);
   const includeDemoPreview = controlledShowExamples ?? localIncludeDemoPreview;
   const toggleIncludeDemoPreview = onToggleExamples ?? (() => setLocalIncludeDemoPreview((v) => !v));
+  const [localIncludePaperPreview, setLocalIncludePaperPreview] = useState(false);
+  const includePaperPreview = controlledShowPaperTrades ?? localIncludePaperPreview;
+  const toggleIncludePaperPreview =
+    onTogglePaperTrades ?? (() => setLocalIncludePaperPreview((v) => !v));
   const [allocationHovered, setAllocationHovered] = useState(false);
   const [allocationPinned, setAllocationPinned] = useState(false);
   const [hoveredSector, setHoveredSector] = useState<HoveredAllocationSector | null>(null);
@@ -462,9 +473,17 @@ export function AnalyticsView({
     [trades]
   );
 
+  const paperAnyCount = useMemo(
+    () => trades.filter((t) => t.is_paper && !t.is_demo).length,
+    [trades]
+  );
+
   const eligibleTrades = useMemo(
-    () => trades.filter((t) => includeDemoPreview || !t.is_demo),
-    [trades, includeDemoPreview]
+    () =>
+      trades.filter(
+        (t) => (includeDemoPreview || !t.is_demo) && (includePaperPreview || !t.is_paper)
+      ),
+    [trades, includeDemoPreview, includePaperPreview]
   );
 
   const closedTrades = useMemo(
@@ -623,40 +642,54 @@ export function AnalyticsView({
     [closedTrades, benchmarkComparison.byTradeId]
   );
 
-  // Allocation Donut (real holdings by default; also previews demo active swings in Example Preview Mode)
+  // Allocation Donut (real holdings by default; also previews demo/paper active swings when toggled)
   const activeSwingStocks = useMemo(
-    () => buildActiveSwingStockSlices(trades, { includeDemo: includeDemoPreview }),
-    [trades, includeDemoPreview]
+    () =>
+      buildActiveSwingStockSlices(trades, {
+        includeDemo: includeDemoPreview,
+        includePaper: includePaperPreview,
+      }),
+    [trades, includeDemoPreview, includePaperPreview]
   );
   const coreEtfs = useMemo(
     () => buildCoreEtfSlices(portfolio?.etfs || []),
     [portfolio?.etfs]
   );
 
-  const demoActiveDeployedBase = useMemo(() => {
-    if (!includeDemoPreview) return 0;
+  const previewActiveDeployedBase = useMemo(() => {
+    if (!includeDemoPreview && !includePaperPreview) return 0;
     return trades
-      .filter((t) => t.is_demo && (t.status === 'OPEN' || t.status === 'PARTIAL'))
+      .filter(
+        (t) =>
+          (t.status === 'OPEN' || t.status === 'PARTIAL') &&
+          ((includeDemoPreview && t.is_demo) || (includePaperPreview && t.is_paper && !t.is_demo))
+      )
       .reduce((sum, t) => {
         const fx = Number(t.fx_rate_to_base) > 0 ? Number(t.fx_rate_to_base) : 1;
         return sum + Math.max(0, Number(t.remaining_shares) * Number(t.entry_price) * fx);
       }, 0);
-  }, [trades, includeDemoPreview]);
+  }, [trades, includeDemoPreview, includePaperPreview]);
 
   const allocationMetrics = useMemo(() => {
     const m = portfolio?.metrics;
     if (!m) return null;
-    if (!includeDemoPreview || demoActiveDeployedBase <= 0) return m;
-    const previewSwings = Number((m.swingDeployedUsd + demoActiveDeployedBase).toFixed(2));
+    if ((!includeDemoPreview && !includePaperPreview) || previewActiveDeployedBase <= 0) return m;
+    const previewSwings = Number((m.swingDeployedUsd + previewActiveDeployedBase).toFixed(2));
     const previewCash = Number(Math.max(0, m.totalCapital - previewSwings - m.etfActualUsd).toFixed(2));
     return {
       ...m,
       swingDeployedUsd: previewSwings,
       cashActualUsd: previewCash,
     };
-  }, [portfolio?.metrics, includeDemoPreview, demoActiveDeployedBase]);
+  }, [portfolio?.metrics, includeDemoPreview, includePaperPreview, previewActiveDeployedBase]);
 
-  const isDemoAllocationPreview = Boolean(includeDemoPreview && demoActiveDeployedBase > 0);
+  const isDemoAllocationPreview = Boolean(
+    (includeDemoPreview || includePaperPreview) && previewActiveDeployedBase > 0
+  );
+  const processSummary = useMemo(
+    () => summarizeProcessOutcomes(closedTrades),
+    [closedTrades]
+  );
   const canSplitSwings = activeSwingStocks.length > 0;
   const canSplitEtfs = coreEtfs.length > 0;
   const canSplitAny = canSplitSwings || canSplitEtfs;
@@ -834,6 +867,45 @@ export function AnalyticsView({
 
   return (
     <div className="space-y-5">
+      {onOpenVaudTax && (
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={onOpenVaudTax}
+            className="btn-pro-ghost px-3 py-1.5 text-xs"
+          >
+            <Landmark className="h-3.5 w-3.5 text-[#30D158]" />
+            Vaud Tax (eCH-0196)
+          </button>
+        </div>
+      )}
+      {paperAnyCount > 0 && (
+        <div
+          className={`glass-panel flex flex-wrap items-center justify-between gap-2 rounded-xl px-4 py-2.5 text-xs ${
+            includePaperPreview ? '!border-[#A78BFA]/40 text-[#E9D5FF]' : 'text-[#A1A1AA]'
+          }`}
+        >
+          <span>
+            {includePaperPreview ? (
+              <>
+                <strong className="text-[#F5F5F7]">Paper Trades Included:</strong> Previewing analytics and allocation including {paperAnyCount} paper trade(s).
+              </>
+            ) : (
+              <>
+                {paperAnyCount} paper trade(s) are excluded from real portfolio equity and performance metrics.
+              </>
+            )}
+          </span>
+          <button
+            type="button"
+            onClick={toggleIncludePaperPreview}
+            className="btn-pro-ghost px-3 py-1 text-xs"
+          >
+            {includePaperPreview ? 'Exclude Paper Trades' : 'Include Paper Trades'}
+          </button>
+        </div>
+      )}
+
       {demoAnyCount > 0 && (
         <div
           className={`glass-panel flex flex-wrap items-center justify-between gap-2 rounded-xl px-4 py-2.5 text-xs ${
@@ -907,6 +979,50 @@ export function AnalyticsView({
           icon={<RotateCcw className="h-4 w-4" />}
         />
       </div>
+
+      {processSummary.reviewed > 0 && (
+        <div className="glass-panel flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-3 text-xs">
+          <div className="flex items-center gap-2.5">
+            <ClipboardCheck className="h-4 w-4 text-[#A1A1AA]" />
+            <div>
+              <span className="font-semibold text-[#F5F5F7]">
+                Process Adherence: {processSummary.processScorePct}%
+              </span>
+              <span className="ml-2 text-[#8E8E93]">
+                ({processSummary.reviewed}/{processSummary.total} closed trades rated in Monthly Review)
+              </span>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-3 text-[11px] tabular-nums">
+            <span className="text-[#30D158]">
+              Disciplined Win: <strong>{processSummary.disciplinedWins}</strong>
+            </span>
+            <span className="text-[#64D2FF]">
+              Disciplined Loss: <strong>{processSummary.disciplinedLosses}</strong>
+            </span>
+            <span className="text-[#E5B84B]">
+              Lucky Win: <strong>{processSummary.luckyWins}</strong>
+            </span>
+            <span className="text-[#FF6961]">
+              Unforced Error: <strong>{processSummary.unforcedErrors}</strong>
+            </span>
+            <span className="border-l border-white/10 pl-3 text-[#A1A1AA]">
+              Avg R Followed:{' '}
+              <strong className="text-[#F5F5F7]">
+                {processSummary.avgRFollowed !== null
+                  ? `${processSummary.avgRFollowed >= 0 ? '+' : ''}${processSummary.avgRFollowed.toFixed(2)}R`
+                  : '—'}
+              </strong>{' '}
+              vs. Broke:{' '}
+              <strong className="text-[#F5F5F7]">
+                {processSummary.avgRBroke !== null
+                  ? `${processSummary.avgRBroke >= 0 ? '+' : ''}${processSummary.avgRBroke.toFixed(2)}R`
+                  : '—'}
+              </strong>
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Row 1: Equity Curve + Allocation Donut */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">

@@ -536,6 +536,7 @@ export function CloseTradeModal({
   });
   const [soldTooEarly, setSoldTooEarly] = useState(Boolean(trade.sold_too_early));
   const [reversedAfter, setReversedAfter] = useState(Boolean(trade.reversed_after_exit));
+  const [planFollowed, setPlanFollowed] = useState<boolean | null>(trade.plan_followed ?? null);
   const [lessons, setLessons] = useState(trade.lessons_learned || '');
   const [exitChartPath, setExitChartPath] = useState<string | null>(trade.exit_chart_path);
   const [busy, setBusy] = useState(false);
@@ -593,6 +594,7 @@ export function CloseTradeModal({
         exit_reason: exitReason,
         sold_too_early: soldTooEarly,
         reversed_after_exit: reversedAfter,
+        plan_followed: planFollowed,
         lessons_learned: lessons,
         exit_chart_path: exitChartPath,
         exit_fees_usd: numExitFees,
@@ -755,6 +757,40 @@ export function CloseTradeModal({
                 </span>
               </div>
             )}
+          </div>
+
+          {/* Plan Adherence Check */}
+          <div className="glass-subcard flex flex-wrap items-center justify-between gap-2 rounded-lg px-3 py-2.5">
+            <div>
+              <div className="font-medium text-[#F5F5F7]">Did I follow my plan?</div>
+              <div className="text-[10px] text-[#8E8E93]">
+                Rate process separately from P&amp;L (editable anytime in Monthly Review)
+              </div>
+            </div>
+            <div className="inline-flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setPlanFollowed((cur) => (cur === true ? null : true))}
+                className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                  planFollowed === true
+                    ? 'border-[#30D158]/50 bg-[#30D158]/20 text-[#30D158]'
+                    : 'border-white/10 bg-white/[0.03] text-[#A1A1AA] hover:border-white/25 hover:text-white'
+                }`}
+              >
+                Yes
+              </button>
+              <button
+                type="button"
+                onClick={() => setPlanFollowed((cur) => (cur === false ? null : false))}
+                className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                  planFollowed === false
+                    ? 'border-[#FF453A]/50 bg-[#FF453A]/20 text-[#FF6961]'
+                    : 'border-white/10 bg-white/[0.03] text-[#A1A1AA] hover:border-white/25 hover:text-white'
+                }`}
+              >
+                No
+              </button>
+            </div>
           </div>
 
           {/* Patience Check */}

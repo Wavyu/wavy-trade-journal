@@ -15,6 +15,11 @@ import type {
   Trade,
   TradeFormData,
 } from '../types/trading';
+import type {
+  VaudTaxConfig,
+  VaudTaxSecurityOverride,
+  VaudTaxStatement,
+} from '../types/tax';
 
 export interface UiPreferences {
   blurPortfolio: boolean;
@@ -146,6 +151,7 @@ export const api = {
       exit_reason: string;
       sold_too_early: boolean;
       reversed_after_exit: boolean;
+      plan_followed?: boolean | null;
       lessons_learned: string;
       exit_chart_path?: string | null;
       exit_fees_usd?: number;
@@ -200,11 +206,21 @@ export const api = {
     etfTickers: string[];
     syncCapital: boolean;
     importClosedTrades: boolean;
+    portablePassphrase?: string;
+    rememberOnDevice?: boolean;
   }) =>
     request<IbkrConfigStatus>('/api/ibkr/config', {
       method: 'PUT',
       body: JSON.stringify(data),
     }),
+
+  unlockIbkrVault: (data: { passphrase: string; rememberOnDevice?: boolean }) =>
+    request<IbkrConfigStatus>('/api/ibkr/unlock', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  forgetIbkrDevice: () => request<IbkrConfigStatus>('/api/ibkr/forget-device', { method: 'POST' }),
 
   deleteIbkrConfig: () => request<IbkrConfigStatus>('/api/ibkr/config', { method: 'DELETE' }),
 
@@ -266,6 +282,19 @@ export const api = {
       body: JSON.stringify({ content }),
     }),
 
+  saveMonthlyReview: (
+    monthKey: string,
+    data: {
+      rule_to_carry_forward?: string;
+      review_completed_at?: string | null;
+      content?: string;
+    }
+  ) =>
+    request<MonthlyNote>(`/api/monthly-notes/${encodeURIComponent(monthKey)}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+
   getPreferences: () => request<UiPreferences>('/api/preferences'),
 
   updatePreferences: (
@@ -310,4 +339,95 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ trades }),
     }),
+
+  getVaudTaxConfig: () => request<VaudTaxConfig>('/api/tax/config'),
+
+  updateVaudTaxConfig: (data: Partial<VaudTaxConfig>) =>
+    request<VaudTaxConfig>('/api/tax/config', {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+
+  fetchVaudTaxFxRates: (taxYear: number) =>
+    request<{ rates: Record<string, number>; source: string; rateDate: string }>(
+      '/api/tax/fx-rates',
+      {
+        method: 'POST',
+        body: JSON.stringify({ taxYear }),
+      }
+    ),
+
+  parseVaudTax: (data: {
+    xml?: string;
+    useSavedIbkr?: boolean;
+    queryId?: string;
+    demo?: boolean;
+    taxYear?: number;
+    fetchOfficialFx?: boolean;
+  }) =>
+    request<{ statement: VaudTaxStatement; rawXmlLength: number; isDemo: boolean }>(
+      '/api/tax/parse',
+      {
+        method: 'POST',
+        body: JSON.stringify(data),
+      }
+    ),
+
+  recomputeVaudTax: (data: {
+    statement: VaudTaxStatement;
+    fxRatesToChf?: Record<string, number>;
+    fxSource?: string;
+    fxRateDate?: string;
+    overrides?: Record<string, VaudTaxSecurityOverride>;
+    client?: Partial<VaudTaxStatement['client']>;
+    canton?: string;
+    saveOverrides?: boolean;
+  }) =>
+    request<{ statement: VaudTaxStatement }>('/api/tax/recompute', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  downloadVaudTaxExport: async (
+    kind: 'pdf' | 'ech0196-pdf' | 'ech0196-xml' | 'csv',
+    statement: VaudTaxStatement
+  ): Promise<{ filename: string; segments?: number }> => {
+    const res = await fetch(`/api/tax/export/${kind}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ statement }),
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      let msg = `Export failed (${res.status})`;
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed.error) msg = parsed.error;
+      } catch {
+        if (text) msg = text;
+      }
+      throw new Error(msg);
+    }
+
+    const disposition = res.headers.get('Content-Disposition') || '';
+    const match = /filename="?([^";\r\n]+)"?/i.exec(disposition);
+    const fallbackExt = kind === 'ech0196-xml' ? 'xml' : kind === 'csv' ? 'csv' : 'pdf';
+    const filename = match?.[1] || `VaudTax-${statement.taxYear}.${fallbackExt}`;
+    const segmentsHeader = res.headers.get('X-ECH0196-Segments');
+
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+    return {
+      filename,
+      segments: segmentsHeader ? Number(segmentsHeader) : undefined,
+    };
+  },
 };

@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ClipboardCheck,
   Edit3,
   Image as ImageIcon,
   Search,
@@ -11,8 +12,17 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { getLocalTodayIso } from '../lib/calendar';
 import { getBlurClass, usePrivacy } from '../lib/privacy';
-import { calcDaysHeld, formatDateEu, formatMoney, formatPct, formatPrice, toBaseAmount } from '../lib/strategy';
+import {
+  addTradingDays,
+  calcDaysHeld,
+  formatDateEu,
+  formatMoney,
+  formatPct,
+  formatPrice,
+  toBaseAmount,
+} from '../lib/strategy';
 import { ENTRY_LINE_LABELS, EXIT_REASONS, type PortfolioSummary, type Trade } from '../types/trading';
 
 interface TradeJournalViewProps {
@@ -20,6 +30,9 @@ interface TradeJournalViewProps {
   portfolio?: PortfolioSummary | null;
   showExamples?: boolean;
   onSetShowExamples?: (next: boolean) => void;
+  showPaperTrades?: boolean;
+  onSetShowPaperTrades?: (next: boolean) => void;
+  onOpenMonthlyReview?: () => void;
   onRefresh: () => Promise<void>;
   onEditTrade: (trade: Trade) => void;
   onPreviewChart: (path: string) => void;
@@ -31,6 +44,9 @@ export function TradeJournalView({
   portfolio,
   showExamples: controlledShowExamples,
   onSetShowExamples,
+  showPaperTrades: controlledShowPaperTrades,
+  onSetShowPaperTrades,
+  onOpenMonthlyReview,
   onRefresh,
   onEditTrade,
   onPreviewChart,
@@ -45,16 +61,40 @@ export function TradeJournalView({
   const [localShowExamples, setLocalShowExamples] = useState(false);
   const showExamples = controlledShowExamples ?? localShowExamples;
   const setShowExamples = onSetShowExamples ?? setLocalShowExamples;
-  const [expandedId, setExpandedId] = useState<number | null>(trades.find((t) => !t.is_demo)?.id ?? null);
+  const [localShowPaperTrades, setLocalShowPaperTrades] = useState(false);
+  const showPaperTrades = controlledShowPaperTrades ?? localShowPaperTrades;
+  const setShowPaperTrades = onSetShowPaperTrades ?? setLocalShowPaperTrades;
+  const [expandedId, setExpandedId] = useState<number | null>(
+    trades.find((t) => !t.is_demo && !t.is_paper)?.id ?? null
+  );
   const [deletingId, setDeletingId] = useState<number | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const demoCount = useMemo(() => trades.filter((t) => t.is_demo).length, [trades]);
+  const paperCount = useMemo(() => trades.filter((t) => t.is_paper && !t.is_demo).length, [trades]);
+
+  const reviewAttentionCount = useMemo(() => {
+    const todayIso = getLocalTodayIso();
+    const unratedClosed = trades.filter(
+      (t) =>
+        !t.is_demo &&
+        !t.is_paper &&
+        t.status === 'CLOSED' &&
+        (t.plan_followed === null || t.plan_followed === undefined)
+    ).length;
+    const duePaper = trades.filter((t) => {
+      if (t.is_demo || !t.is_paper || t.skip_verdict) return false;
+      const due = t.review_due_date || addTradingDays(t.entry_date, 10);
+      return Boolean(due && due <= todayIso);
+    }).length;
+    return unratedClosed + duePaper;
+  }, [trades]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return trades.filter((t) => {
       if (!showExamples && t.is_demo) return false;
+      if (!showPaperTrades && t.is_paper) return false;
       if (statusFilter !== 'ALL' && t.status !== statusFilter) return false;
       if (lineFilter !== 'ALL' && t.entry_line_type !== lineFilter) return false;
       if (ddFilter === 'HOLDABLE' && t.dd_score < 6) return false;
@@ -67,12 +107,12 @@ export function TradeJournalView({
         }
       }
       if (q) {
-        const hay = `${t.ticker} ${t.company_name} ${t.sector} ${t.dd_notes} ${t.lessons_learned}`.toLowerCase();
+        const hay = `${t.ticker} ${t.company_name} ${t.sector} ${t.dd_notes} ${t.lessons_learned} ${t.skip_reason}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [trades, search, statusFilter, lineFilter, ddFilter, exitFilter, showExamples]);
+  }, [trades, search, statusFilter, lineFilter, ddFilter, exitFilter, showExamples, showPaperTrades]);
 
   const handleDelete = async (trade: Trade) => {
     if (deletingId !== null) return;
@@ -151,6 +191,18 @@ export function TradeJournalView({
           ))}
         </select>
 
+        {paperCount > 0 && (
+          <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-[#A78BFA]/25 bg-[#A78BFA]/[0.07] px-2.5 py-1.5 text-xs text-[#E9D5FF] hover:border-[#A78BFA]/45">
+            <input
+              type="checkbox"
+              checked={showPaperTrades}
+              onChange={(e) => setShowPaperTrades(e.target.checked)}
+              className="accent-[#A78BFA]"
+            />
+            <span>Show Paper ({paperCount})</span>
+          </label>
+        )}
+
         {demoCount > 0 && (
           <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 py-1.5 text-xs text-[#D4D4D8] hover:border-white/20">
             <input
@@ -161,6 +213,23 @@ export function TradeJournalView({
             />
             <span>Show Examples ({demoCount})</span>
           </label>
+        )}
+
+        {onOpenMonthlyReview && (
+          <button
+            type="button"
+            onClick={onOpenMonthlyReview}
+            className="btn-pro-primary px-3 py-1.5 text-xs"
+            title="Review closed trades, rate plan adherence, revisit 10-day paper setups, and set next month's rule"
+          >
+            <ClipboardCheck className="h-3.5 w-3.5" />
+            <span>Monthly Review</span>
+            {reviewAttentionCount > 0 && (
+              <span className="ml-0.5 rounded-full bg-black/25 px-1.5 py-0.2 text-[10px] font-semibold tabular-nums">
+                {reviewAttentionCount}
+              </span>
+            )}
+          </button>
         )}
 
         {onOpenCsvImport && (
@@ -296,6 +365,14 @@ function FragmentRow({
             <div>
               <div className="flex items-center gap-1.5">
                 <span className="font-semibold text-[#F5F5F7]">{t.ticker}</span>
+                {t.is_paper && (
+                  <span
+                    className="rounded border border-[#A78BFA]/40 bg-[#A78BFA]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#C4B5FD]"
+                    title="Paper Trade — excluded from real portfolio & analytics unless toggled"
+                  >
+                    Paper
+                  </span>
+                )}
                 {t.is_demo && (
                   <span
                     className="rounded border border-white/[0.12] bg-white/[0.05] px-1.5 py-0.5 text-[10px] font-medium text-[#A1A1AA]"
@@ -385,7 +462,19 @@ function FragmentRow({
           )}
         </td>
         <td className="px-3 py-3">
-          <div className="text-[#D4D4D8]">{t.exit_reason || '—'}</div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[#D4D4D8]">{t.exit_reason || '—'}</span>
+            {t.status === 'CLOSED' && t.plan_followed === true && (
+              <span className="rounded border border-[#30D158]/35 bg-[#30D158]/10 px-1.5 py-0.2 text-[10px] font-medium text-[#30D158]">
+                Plan OK
+              </span>
+            )}
+            {t.status === 'CLOSED' && t.plan_followed === false && (
+              <span className="rounded border border-[#E5B84B]/35 bg-[#E5B84B]/10 px-1.5 py-0.2 text-[10px] font-medium text-[#E5B84B]">
+                Broke Plan
+              </span>
+            )}
+          </div>
           {t.reversed_after_exit && (
             <span className="text-[11px] text-[#FF453A]">Reversed after exit</span>
           )}
@@ -419,6 +508,35 @@ function FragmentRow({
             {t.is_demo && (
               <div className="mb-3 rounded-lg border border-white/[0.08] bg-white/[0.03] px-3.5 py-2 text-xs text-[#A1A1AA]">
                 <strong className="text-[#F5F5F7]">Demonstrative Example Trade:</strong> Kept for strategy reference only — excluded from portfolio value, buying power, risk alerts, and analytics.
+              </div>
+            )}
+            {t.is_paper && (
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#A78BFA]/30 bg-[#A78BFA]/[0.07] px-3.5 py-2 text-xs text-[#D8B4FE]">
+                <div>
+                  <strong className="text-[#F5F5F7]">Paper Trade:</strong>{' '}
+                  {t.skip_reason ? t.skip_reason : 'Tracked separately from real capital, open risk, and IBKR sync.'}
+                  {t.skip_review_notes && (
+                    <span className="ml-2 text-[#A1A1AA]">· Revisit note: {t.skip_review_notes}</span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 text-[11px]">
+                  {t.review_due_date && (
+                    <span className="tabular-nums text-[#C4B5FD]">
+                      10d revisit: {formatDateEu(t.review_due_date)}
+                    </span>
+                  )}
+                  {t.skip_verdict && (
+                    <span
+                      className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                        t.skip_verdict === 'GOOD_PASS'
+                          ? 'border-[#30D158]/40 bg-[#30D158]/15 text-[#30D158]'
+                          : 'border-[#E5B84B]/40 bg-[#E5B84B]/15 text-[#E5B84B]'
+                      }`}
+                    >
+                      {t.skip_verdict === 'GOOD_PASS' ? 'Good Pass' : 'Missed Opportunity'}
+                    </span>
+                  )}
+                </div>
               </div>
             )}
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">

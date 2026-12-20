@@ -41,7 +41,9 @@ function buildIcoFromPngs(entries) {
 }
 
 const isDevVariant = process.argv.includes('--dev');
-const outBaseName = isDevVariant ? 'dev-icon' : 'icon';
+const isUsbVariant = process.argv.includes('--usb');
+const outBaseName = isDevVariant ? 'dev-icon' : isUsbVariant ? 'usb-icon' : 'icon';
+const variantLabel = isDevVariant ? 'DEV ' : isUsbVariant ? 'USB ' : '';
 
 const palette = isDevVariant
   ? {
@@ -49,20 +51,29 @@ const palette = isDevVariant
       bgBottom: '255, 13, 10, 20',   // Deep Void Indigo (#0D0A14)
       border: '215, 255, 159, 10',   // Vibrant Amber (#FF9F0A)
       accent: '255, 255, 159, 10',   // Vibrant Amber (#FF9F0A)
-      textShiftY: -34.0,
-      showDevPill: true,
+      textShiftY: -68.0,
+      pillText: 'DEV',
+    }
+  : isUsbVariant
+  ? {
+      bgTop: '255, 42, 22, 72',      // Deep Royal Violet (#2A1648)
+      bgBottom: '255, 14, 8, 26',    // Deep Obsidian Purple (#0E081A)
+      border: '220, 191, 90, 242',   // Vibrant Amethyst (#BF5AF2)
+      accent: '255, 191, 90, 242',   // Vibrant Amethyst (#BF5AF2)
+      textShiftY: -68.0,
+      pillText: 'USB',
     }
   : {
       bgTop: '255, 28, 29, 36',      // Obsidian (#1C1D24)
       bgBottom: '255, 10, 10, 13',   // Near-black (#0A0A0D)
       border: '145, 48, 209, 88',    // Emerald (#30D158)
       accent: '255, 48, 209, 88',    // Emerald (#30D158)
-      textShiftY: -2.0,
-      showDevPill: false,
+      textShiftY: -4.0,
+      pillText: '',
     };
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wtj-icon-'));
-const masterPngPath = path.join(tmpDir, 'master-512.png');
+const masterPngPath = path.join(tmpDir, 'master-1024.png');
 const psSingleQuote = (str) => `'${String(str).replace(/'/g, "''")}'`;
 
 const psScript = `
@@ -79,7 +90,7 @@ function New-RoundedRectPath([float]$x, [float]$y, [float]$w, [float]$h, [float]
   return $path
 }
 
-$S = 512
+$S = 1024
 $bmp = New-Object System.Drawing.Bitmap($S, $S, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
 $g = [System.Drawing.Graphics]::FromImage($bmp)
 $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
@@ -87,9 +98,9 @@ $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
 $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
 $g.Clear([System.Drawing.Color]::Transparent)
 
-$pad = 24.0
+$pad = 48.0
 $box = $S - ($pad * 2.0)
-$rad = 108.0
+$rad = 216.0
 $rectPath = New-RoundedRectPath $pad $pad $box $box $rad
 
 # Vertical gradient fill
@@ -115,25 +126,25 @@ $g.FillRectangle($sheenBrush, $sheenRect)
 $g.ResetClip()
 
 # Accent border
-$borderPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(${palette.border}), 10.0)
+$borderPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(${palette.border}), 20.0)
 $g.DrawPath($borderPen, $rectPath)
 
 # Subtle inner top highlight line
-$innerPath = New-RoundedRectPath ($pad + 6.0) ($pad + 6.0) ($box - 12.0) ($box - 12.0) ($rad - 5.0)
-$topHighlightPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(34, 255, 255, 255), 2.5)
+$innerPath = New-RoundedRectPath ($pad + 12.0) ($pad + 12.0) ($box - 24.0) ($box - 24.0) ($rad - 10.0)
+$topHighlightPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(34, 255, 255, 255), 5.0)
 $g.DrawPath($topHighlightPen, $innerPath)
 
 # Bold WTJ monogram: WT in #F5F5F7 + J in accent color
 $fontFamily = New-Object System.Drawing.FontFamily("Segoe UI")
-$font = New-Object System.Drawing.Font($fontFamily, ${palette.showDevPill ? '138.0' : '146.0'}, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
+$font = New-Object System.Drawing.Font($fontFamily, ${palette.pillText ? '276.0' : '292.0'}, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
 $fmt = [System.Drawing.StringFormat]::GenericTypographic
 $fmt.FormatFlags = [System.Drawing.StringFormatFlags]::MeasureTrailingSpaces
 
-$wtSize = $g.MeasureString("WT", $font, 1000, $fmt)
-$jSize = $g.MeasureString("J", $font, 1000, $fmt)
-$gap = 4.0
+$wtSize = $g.MeasureString("WT", $font, 2000, $fmt)
+$jSize = $g.MeasureString("J", $font, 2000, $fmt)
+$gap = 8.0
 $totalW = $wtSize.Width + $gap + $jSize.Width
-$startX = ($S - $totalW) / 2.0 - 4.0
+$startX = ($S - $totalW) / 2.0 - 8.0
 $textY = ($S - $wtSize.Height) / 2.0 + (${palette.textShiftY})
 
 $whiteBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 245, 245, 247))
@@ -143,22 +154,22 @@ $g.DrawString("WT", $font, $whiteBrush, [float]$startX, [float]$textY, $fmt)
 $g.DrawString("J", $font, $accentBrush, [float]($startX + $wtSize.Width + $gap), [float]$textY, $fmt)
 
 ${
-  palette.showDevPill
+  palette.pillText
     ? `
-# High-contrast DEV pill badge at bottom
-$pillW = 210.0
-$pillH = 74.0
+# High-contrast pill badge at bottom
+$pillW = 420.0
+$pillH = 148.0
 $pillX = ($S - $pillW) / 2.0
-$pillY = 362.0
-$pillPath = New-RoundedRectPath $pillX $pillY $pillW $pillH 37.0
+$pillY = 724.0
+$pillPath = New-RoundedRectPath $pillX $pillY $pillW $pillH 74.0
 $g.FillPath($accentBrush, $pillPath)
 
-$devFont = New-Object System.Drawing.Font($fontFamily, 48.0, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
-$devSize = $g.MeasureString("DEV", $devFont, 1000, $fmt)
-$devX = $pillX + ($pillW - $devSize.Width) / 2.0 - 2.0
-$devY = $pillY + ($pillH - $devSize.Height) / 2.0 - 1.0
-$darkTextBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 13, 10, 20))
-$g.DrawString("DEV", $devFont, $darkTextBrush, [float]$devX, [float]$devY, $fmt)
+$pillFont = New-Object System.Drawing.Font($fontFamily, 96.0, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
+$pillSize = $g.MeasureString("${palette.pillText}", $pillFont, 2000, $fmt)
+$pillTextX = $pillX + ($pillW - $pillSize.Width) / 2.0 - 4.0
+$pillTextY = $pillY + ($pillH - $pillSize.Height) / 2.0 - 2.0
+$darkTextBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 14, 8, 26))
+$g.DrawString("${palette.pillText}", $pillFont, $darkTextBrush, [float]$pillTextX, [float]$pillTextY, $fmt)
 `
     : ''
 }
@@ -195,13 +206,13 @@ try {
     png: fs.readFileSync(path.join(tmpDir, `icon-${size}.png`)),
   }));
 
-  const mainPng = pngEntries[pngEntries.length - 1].png;
+  const mainPng = fs.readFileSync(masterPngPath);
   const icoBuf = buildIcoFromPngs(pngEntries);
 
   fs.writeFileSync(path.join(BUILD_DIR, `${outBaseName}.png`), mainPng);
   fs.writeFileSync(path.join(BUILD_DIR, `${outBaseName}.ico`), icoBuf);
 
-  console.log(`Generated WTJ ${isDevVariant ? 'DEV ' : ''}badge ${outBaseName}.png (${mainPng.length} bytes) and ${outBaseName}.ico (${icoBuf.length} bytes)`);
+  console.log(`Generated WTJ ${variantLabel}badge ${outBaseName}.png (1024x1024, ${mainPng.length} bytes) and ${outBaseName}.ico (${icoBuf.length} bytes)`);
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

@@ -14,7 +14,8 @@
     --chart-grid: rgba(255, 255, 255, 0.06);
   }
 
-  html[data-titlebar-overlay="true"] {
+  html[data-titlebar-overlay="true"],
+  html[data-mac-titlebar="true"] {
     --titlebar-height: 56px;
   }
 
@@ -50,11 +51,13 @@
   font-variant-numeric: tabular-nums;
 }
 
-html[data-titlebar-overlay="true"] .app-drag-region {
+html[data-titlebar-overlay="true"] .app-drag-region,
+html[data-mac-titlebar="true"] .app-drag-region {
   -webkit-app-region: drag;
 }
 
-html[data-titlebar-overlay="true"] .app-no-drag {
+html[data-titlebar-overlay="true"] .app-no-drag,
+html[data-mac-titlebar="true"] .app-no-drag {
   -webkit-app-region: no-drag;
 }
 
@@ -67,6 +70,13 @@ html[data-titlebar-overlay="true"] .desktop-titlebar-inset {
           calc(100vw - env(titlebar-area-width, calc(100vw - 144px)) - env(titlebar-area-x, 0px) + 16px)
         ) - max(0px, (100vw - 1360px) / 2)
     )
+  );
+}
+
+html[data-mac-titlebar="true"] .desktop-titlebar-inset {
+  padding-left: max(
+    1.5rem,
+    calc(86px - max(0px, (100vw - 1360px) / 2))
   );
 }
 

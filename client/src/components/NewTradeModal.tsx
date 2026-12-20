@@ -14,6 +14,7 @@ import {
 import { api } from '../lib/api';
 import { getLocalTodayIso } from '../lib/calendar';
 import {
+  addTradingDays,
   calcBouncePct,
   DEFAULT_BASE_MAX_POS_PCT,
   DEFAULT_IBKR_FEE_PLAN,
@@ -31,6 +32,7 @@ import {
 } from '../lib/strategy';
 import {
   ENTRY_LINE_LABELS,
+  SKIP_REASON_PRESETS,
   SUPPORTED_CURRENCIES,
   type AnalystRating,
   type EntryLineType,
@@ -49,6 +51,7 @@ interface NewTradeModalProps {
   activeTrades: Trade[];
   editingTrade?: Trade | null;
   initialEntryDate?: string | null;
+  carryForwardRule?: { monthKey: string; rule: string } | null;
   onClose: () => void;
   onSaved: () => Promise<void>;
   onPreviewChart: (path: string) => void;
@@ -117,6 +120,12 @@ function buildInitialForm(
       entry_chart_path: trade.entry_chart_path,
       exit_chart_path: trade.exit_chart_path,
       is_demo: trade.is_demo,
+      is_paper: Boolean(trade.is_paper),
+      plan_followed: trade.plan_followed ?? null,
+      skip_reason: trade.skip_reason || '',
+      review_due_date: trade.review_due_date || null,
+      skip_verdict: trade.skip_verdict ?? null,
+      skip_review_notes: trade.skip_review_notes || '',
     };
   }
 
@@ -176,6 +185,12 @@ function buildInitialForm(
     entry_chart_path: null,
     exit_chart_path: null,
     is_demo: false,
+    is_paper: false,
+    plan_followed: null,
+    skip_reason: '',
+    review_due_date: null,
+    skip_verdict: null,
+    skip_review_notes: '',
   };
 }
 
@@ -192,6 +207,7 @@ export function NewTradeModal({
   activeTrades,
   editingTrade,
   initialEntryDate,
+  carryForwardRule,
   onClose,
   onSaved,
   onPreviewChart,
@@ -455,6 +471,19 @@ export function NewTradeModal({
         next.ltf_confluence = value === 'HTF_LTF_CONFLUENCE';
         next.htf_bounce_confirmed = value === 'HTF_MIN' || value === 'HTF_LTF_CONFLUENCE';
       }
+      if (key === 'is_paper') {
+        if (value) {
+          next.is_demo = false;
+          if (!next.review_due_date) {
+            next.review_due_date = addTradingDays(next.entry_date, 10) || null;
+          }
+        } else {
+          next.review_due_date = null;
+        }
+      }
+      if (key === 'entry_date' && typeof value === 'string' && next.is_paper && !editingTrade) {
+        next.review_due_date = addTradingDays(value, 10) || null;
+      }
       return next;
     });
   };
@@ -601,28 +630,136 @@ export function NewTradeModal({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-white/[0.08] px-6 py-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] px-6 py-4">
           <div>
-            <h2 className="text-base font-semibold tracking-tight text-[#F5F5F7]">
-              {editingTrade ? `Edit Trade — ${editingTrade.ticker}` : 'New Swing Trade — Pre-Trade Checklist & Logger'}
-            </h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-base font-semibold tracking-tight text-[#F5F5F7]">
+                {editingTrade
+                  ? `Edit ${form.is_paper ? 'Paper Trade' : 'Trade'} — ${editingTrade.ticker}`
+                  : form.is_paper
+                  ? 'New Paper Trade — Filter Test & 10-Day Revisit'
+                  : 'New Swing Trade — Pre-Trade Checklist & Logger'}
+              </h2>
+              {form.is_paper && (
+                <span className="rounded border border-[#A78BFA]/40 bg-[#A78BFA]/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-[#C4B5FD]">
+                  Paper Trade
+                </span>
+              )}
+            </div>
             <p className="text-xs text-[#8E8E93]">
               Validate L1–L2–L3 trendlines, +5% reversal, VRVP POC, 3-EMA position &amp; Beta sizing before entering
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg p-1.5 text-[#8E8E93] transition-colors hover:bg-white/10 hover:text-[#F5F5F7]"
-          >
-            <X className="h-5 w-5" />
-          </button>
+          <div className="flex items-center gap-2.5">
+            {!editingTrade?.ibkr_source && (
+              <div
+                className="inline-flex rounded-lg border border-white/[0.1] bg-white/[0.03] p-0.5 text-xs"
+                role="group"
+                aria-label="Trade Mode"
+              >
+                <button
+                  type="button"
+                  onClick={() => updateField('is_paper', false)}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                    !form.is_paper
+                      ? 'bg-white/[0.14] text-[#F5F5F7]'
+                      : 'text-[#8E8E93] hover:text-[#D4D4D8]'
+                  }`}
+                >
+                  Real Trade
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateField('is_paper', true)}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                    form.is_paper
+                      ? 'bg-[#A78BFA]/25 text-[#E9D5FF]'
+                      : 'text-[#8E8E93] hover:text-[#D4D4D8]'
+                  }`}
+                >
+                  Paper Trade
+                </button>
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg p-1.5 text-[#8E8E93] transition-colors hover:bg-white/10 hover:text-[#F5F5F7]"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
         </div>
 
         {/* Body */}
         <form onSubmit={handleSubmit} className="grid flex-1 grid-cols-1 overflow-y-auto lg:grid-cols-12">
           {/* Left Form Columns */}
           <div className="space-y-5 p-6 lg:col-span-8">
+            {carryForwardRule && !editingTrade && (
+              <div className="flex items-start gap-2.5 rounded-lg border border-[#C8A86B]/30 bg-[#C8A86B]/[0.07] px-3.5 py-2.5 text-xs">
+                <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#E5B84B]" />
+                <div>
+                  <span className="font-semibold text-[#E5B84B]">
+                    Carry-Forward Rule ({carryForwardRule.monthKey}):{' '}
+                  </span>
+                  <span className="text-[#F5F5F7]">{carryForwardRule.rule}</span>
+                </div>
+              </div>
+            )}
+
+            {form.is_paper && (
+              <section className="glass-subcard space-y-2.5 rounded-lg border-[#A78BFA]/30 bg-[#A78BFA]/[0.06] p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[#C4B5FD]">
+                    Paper Trade Context &amp; 10-Trading-Day Revisit
+                  </div>
+                  <span className="text-[10px] text-[#A1A1AA]">
+                    Excluded from real capital, open risk, correlation conflicts &amp; IBKR sync
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {SKIP_REASON_PRESETS.map((preset) => {
+                    const active = form.skip_reason === preset;
+                    return (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => updateField('skip_reason', active ? '' : preset)}
+                        className={`rounded-md border px-2 py-0.5 text-[11px] transition-colors ${
+                          active
+                            ? 'border-[#A78BFA]/60 bg-[#A78BFA]/25 text-[#F5F5F7]'
+                            : 'border-white/10 bg-white/[0.03] text-[#A1A1AA] hover:border-white/25 hover:text-[#F5F5F7]'
+                        }`}
+                      >
+                        {preset}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  <div className="sm:col-span-2">
+                    <label className={labelCls}>Why I Passed / Paper Trade Reason (Optional)</label>
+                    <input
+                      type="text"
+                      placeholder="e.g. RSI was 51, no +5% bounce yet, or testing setup while slots are full..."
+                      value={form.skip_reason}
+                      onChange={(e) => updateField('skip_reason', e.target.value)}
+                      className={inputCls}
+                    />
+                  </div>
+                  <div>
+                    <label className={labelCls}>Revisit Date (+10 Trading Days)</label>
+                    <input
+                      type="date"
+                      value={form.review_due_date || ''}
+                      onChange={(e) => updateField('review_due_date', e.target.value || null)}
+                      className={inputCls}
+                    />
+                  </div>
+                </div>
+              </section>
+            )}
+
             {error && (
               <div className="rounded-lg border border-[#FF453A]/35 bg-[#FF453A]/10 px-3.5 py-2.5 text-xs text-[#FF6961]">
                 {error}
@@ -1566,6 +1703,41 @@ export function NewTradeModal({
                 </div>
               </div>
 
+              {editingTrade?.status === 'CLOSED' && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-black/30 px-3 py-2.5">
+                  <div>
+                    <div className="text-xs font-medium text-[#F5F5F7]">Did I follow my plan?</div>
+                    <div className="text-[10px] text-[#8E8E93]">
+                      Used in Monthly Review to separate disciplined losses from lucky wins
+                    </div>
+                  </div>
+                  <div className="inline-flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => updateField('plan_followed', form.plan_followed === true ? null : true)}
+                      className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                        form.plan_followed === true
+                          ? 'border-[#30D158]/50 bg-[#30D158]/20 text-[#30D158]'
+                          : 'border-white/10 bg-white/[0.03] text-[#A1A1AA] hover:border-white/25 hover:text-white'
+                      }`}
+                    >
+                      Yes
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => updateField('plan_followed', form.plan_followed === false ? null : false)}
+                      className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                        form.plan_followed === false
+                          ? 'border-[#FF453A]/50 bg-[#FF453A]/20 text-[#FF6961]'
+                          : 'border-white/10 bg-white/[0.03] text-[#A1A1AA] hover:border-white/25 hover:text-white'
+                      }`}
+                    >
+                      No
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <ChartDropzone
                   label="Entry Chart Screenshot (4H / 1D)"
@@ -1836,7 +2008,13 @@ export function NewTradeModal({
                 className="btn-pro-primary px-4 py-2 text-xs"
               >
                 <Save className="h-3.5 w-3.5" />
-                {saving ? 'Saving...' : editingTrade ? 'Save Changes' : 'Log Swing Trade'}
+                {saving
+                  ? 'Saving...'
+                  : editingTrade
+                  ? 'Save Changes'
+                  : form.is_paper
+                  ? 'Log Paper Trade'
+                  : 'Log Swing Trade'}
               </button>
             </div>
           </aside>

@@ -1,13 +1,22 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { app, ipcMain } from 'electron';
+import { app, ipcMain, shell } from 'electron';
 import electronUpdater from 'electron-updater';
 import { isUpdaterConfigured } from './updaterConfig.js';
 
 const { autoUpdater } = electronUpdater;
 
-export function initUpdater({ getMainWindow, rootDir, dataDir }) {
+export function initUpdater({
+  getMainWindow,
+  rootDir,
+  dataDir,
+  isPortable = false,
+  platform = process.platform,
+}) {
   let state = { status: 'idle' };
+  // Unsigned macOS builds cannot use Squirrel.Mac's in-place installer, so we
+  // still check GitHub Releases for new versions and open the Releases page on click.
+  const isManualMacUpdater = platform === 'darwin';
 
   const logFile = path.join(dataDir, 'updater.log');
   const writeLog = (msg) => {
@@ -26,15 +35,21 @@ export function initUpdater({ getMainWindow, rootDir, dataDir }) {
     }
   };
 
-  const configCheck = isUpdaterConfigured(rootDir, {
-    isPackaged: app.isPackaged,
-    resourcesPath: process.resourcesPath,
-  });
+  const configCheck = isPortable
+    ? {
+        ok: false,
+        reason: 'Portable USB mode: update by replacing the app\\ folder (your data\\ folder stays intact).',
+        releaseUrl: null,
+      }
+    : isUpdaterConfigured(rootDir, {
+        isPackaged: app.isPackaged,
+        resourcesPath: process.resourcesPath,
+      });
   if (!configCheck.ok) {
     state = { status: 'disabled', message: configCheck.reason };
   } else {
-    autoUpdater.autoDownload = true;
-    autoUpdater.autoInstallOnAppQuit = true;
+    autoUpdater.autoDownload = !isManualMacUpdater;
+    autoUpdater.autoInstallOnAppQuit = !isManualMacUpdater;
     autoUpdater.logger = {
       info: (m) => writeLog(`INFO: ${m}`),
       warn: (m) => writeLog(`WARN: ${m}`),
@@ -47,7 +62,13 @@ export function initUpdater({ getMainWindow, rootDir, dataDir }) {
     });
 
     autoUpdater.on('update-available', (info) => {
-      broadcast({ status: 'available', version: info?.version });
+      broadcast({
+        status: 'available',
+        version: info?.version,
+        ...(isManualMacUpdater && configCheck.releaseUrl
+          ? { manualDownloadUrl: configCheck.releaseUrl }
+          : {}),
+      });
     });
 
     autoUpdater.on('update-not-available', (info) => {
@@ -89,9 +110,11 @@ export function initUpdater({ getMainWindow, rootDir, dataDir }) {
     return state;
   });
 
-  ipcMain.handle('updater:install', () => {
+  ipcMain.handle('updater:install', async () => {
     if (state.status === 'downloaded') {
       autoUpdater.quitAndInstall(true, true);
+    } else if (state.status === 'available' && state.manualDownloadUrl) {
+      await shell.openExternal(state.manualDownloadUrl);
     }
   });
 

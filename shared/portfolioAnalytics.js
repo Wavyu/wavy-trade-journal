@@ -41,7 +41,7 @@ export function calcPortfolioRiskExposure({
   maxOpenRiskPct = DEFAULT_MAX_OPEN_RISK_PCT,
 }) {
   const realActive = (Array.isArray(activeTrades) ? activeTrades : []).filter((t) => {
-    if (!t || t.is_demo) return false;
+    if (!t || t.is_demo || t.is_paper) return false;
     if (t.status !== undefined && t.status !== 'OPEN' && t.status !== 'PARTIAL') return false;
     return true;
   });

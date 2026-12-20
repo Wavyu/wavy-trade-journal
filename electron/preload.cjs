@@ -15,4 +15,12 @@ contextBridge.exposeInMainWorld('apexDesktop', {
     ipcRenderer.on('updater:state', listener);
     return () => ipcRenderer.removeListener('updater:state', listener);
   },
+  getPortableStatus: () => ipcRenderer.invoke('portable:get-status'),
+  updatePortableBackupConfig: (updates) =>
+    ipcRenderer.invoke('portable:update-backup-config', updates),
+  chooseBackupFolder: () => ipcRenderer.invoke('portable:choose-backup-folder'),
+  openBackupFolder: () => ipcRenderer.invoke('portable:open-backup-folder'),
+  runPcBackupNow: () => ipcRenderer.invoke('portable:run-backup-now'),
+  chooseUsbExportFolder: () => ipcRenderer.invoke('portable:choose-usb-folder'),
+  exportToPortableUsb: (payload) => ipcRenderer.invoke('portable:export-to-usb', payload),
 });

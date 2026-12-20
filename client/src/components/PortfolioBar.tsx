@@ -142,6 +142,17 @@ export function PortfolioBar({
               <span>Update {updateState.version ? `v${updateState.version} ` : ''}Ready · Restart</span>
             </button>
           )}
+          {updateState?.status === 'available' && updateState.manualDownloadUrl && onInstallUpdate && (
+            <button
+              type="button"
+              onClick={onInstallUpdate}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#30D158]/40 bg-[#30D158]/15 px-3 py-1.5 text-xs font-medium text-[#30D158] transition-colors hover:bg-[#30D158]/25"
+              title="Open GitHub Releases to download the latest macOS update"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>Update {updateState.version ? `v${updateState.version} ` : ''}Available</span>
+            </button>
+          )}
           {updateState?.status === 'downloading' && (
             <span className="hidden items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-[#A1A1AA] tabular-nums sm:inline-flex">
               <RefreshCw className="h-3 w-3 animate-spin" />

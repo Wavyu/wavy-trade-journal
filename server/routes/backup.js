@@ -109,7 +109,7 @@ function validateAndDecodeBase64(b64, maxImageBytes) {
   return buf;
 }
 
-function buildExportPlan(database, uploadsDir, effectiveLimits) {
+export function buildExportPlan(database, uploadsDir, effectiveLimits) {
   const portfolio_config = database.prepare('SELECT * FROM portfolio_config WHERE id = 1').get();
   const etf_holdings = database.prepare('SELECT * FROM etf_holdings ORDER BY id ASC').all();
   const trades = database.prepare('SELECT * FROM trades ORDER BY id ASC').all().map(mapTradeRow);
@@ -318,7 +318,9 @@ function insertRestoredSnapshot(database, runTx, data, pathMap) {
       'exit_date', 'exit_price', 'realized_pnl_usd', 'realized_pnl_pct', 'r_multiple',
       'exit_reason', 'sold_too_early', 'reversed_after_exit',
       'dd_notes', 'reddit_key_stats', 'team_checked', 'lessons_learned',
-      'entry_chart_path', 'exit_chart_path', 'is_demo', 'ibkr_source', 'ibkr_trade_ids', 'created_at', 'updated_at',
+      'entry_chart_path', 'exit_chart_path', 'is_demo', 'is_paper', 'plan_followed',
+      'skip_reason', 'review_due_date', 'skip_verdict', 'skip_review_notes',
+      'ibkr_source', 'ibkr_trade_ids', 'created_at', 'updated_at',
     ];
 
     const placeholders = tradeCols.map(() => '?').join(', ');
@@ -339,6 +341,23 @@ function insertRestoredSnapshot(database, runTx, data, pathMap) {
           return null;
         }
         if (TRADE_BOOL_FIELDS.includes(col)) return toSqlBool(t[col]);
+        if (col === 'plan_followed') {
+          if (t.plan_followed === null || t.plan_followed === undefined || t.plan_followed === '') return null;
+          return toSqlBool(t.plan_followed);
+        }
+        if (col === 'skip_reason' || col === 'skip_review_notes') {
+          return typeof t[col] === 'string' ? t[col] : '';
+        }
+        if (col === 'review_due_date') {
+          return typeof t.review_due_date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(t.review_due_date.trim())
+            ? t.review_due_date.trim()
+            : null;
+        }
+        if (col === 'skip_verdict') {
+          return t.skip_verdict === 'GOOD_PASS' || t.skip_verdict === 'MISSED_OPPORTUNITY'
+            ? t.skip_verdict
+            : null;
+        }
         if (col === 'currency') {
           return typeof t.currency === 'string' && /^[A-Za-z]{3}$/.test(t.currency.trim())
             ? t.currency.trim().toUpperCase()
@@ -391,14 +410,18 @@ function insertRestoredSnapshot(database, runTx, data, pathMap) {
     }
 
     const insertNote = database.prepare(`
-      INSERT INTO monthly_notes (month_key, content, updated_at)
-      VALUES (?, ?, ?)
+      INSERT INTO monthly_notes (month_key, content, rule_to_carry_forward, review_completed_at, updated_at)
+      VALUES (?, ?, ?, ?, ?)
     `);
     for (const note of data.monthly_notes || []) {
       if (note && typeof note.month_key === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(note.month_key)) {
         insertNote.run(
           note.month_key,
           String(note.content ?? ''),
+          String(note.rule_to_carry_forward ?? ''),
+          typeof note.review_completed_at === 'string' && note.review_completed_at.trim()
+            ? note.review_completed_at.trim()
+            : null,
           String(note.updated_at || new Date().toISOString())
         );
       }
@@ -841,7 +864,8 @@ export function createBackupRouter(options = {}) {
       'historical_respects_count', 'bounce_5pct_confirmed', 'below_vrvp_poc', 'vrvp_poc_price',
       'below_3ema', 'market_structure', 'tp_safe_price', 'tp_max_price', 'stop_loss_price',
       'exit_date', 'exit_price', 'realized_pnl_usd', 'realized_pnl_pct', 'r_multiple',
-      'exit_reason', 'sold_too_early', 'reversed_after_exit', 'lessons_learned', 'is_demo',
+      'exit_reason', 'sold_too_early', 'reversed_after_exit', 'plan_followed', 'lessons_learned',
+      'is_demo', 'is_paper', 'skip_reason', 'review_due_date', 'skip_verdict', 'skip_review_notes',
     ];
 
     const lines = [

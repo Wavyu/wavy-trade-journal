@@ -378,7 +378,7 @@ export function reconcileFlexData(db, parsed, options = {}, { dryRun = false } =
   const config = db.prepare('SELECT * FROM portfolio_config WHERE id = 1').get();
   const existingEtfs = db.prepare('SELECT * FROM etf_holdings').all();
   const existingTrades = db
-    .prepare('SELECT * FROM trades WHERE COALESCE(is_demo, 0) = 0')
+    .prepare('SELECT * FROM trades WHERE COALESCE(is_demo, 0) = 0 AND COALESCE(is_paper, 0) = 0')
     .all();
 
   const allEtfRawTickers = [

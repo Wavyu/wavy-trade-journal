@@ -324,9 +324,17 @@ export function buildCalendarMonth(
     todayIso: string;
     swingTargetUsd: number;
     includeDemo?: boolean;
+    includePaper?: boolean;
   }
 ): CalendarMonthData {
-  const { includeWeekends, todayIso, swingTargetUsd, includeDemo = false } = options;
+  const {
+    includeWeekends,
+    todayIso,
+    swingTargetUsd,
+    includeDemo = false,
+    includePaper = false,
+  } = options;
+  const isTradeAllowed = (t: Trade) => (includeDemo || !t.is_demo) && (includePaper || !t.is_paper);
   const monthKey = `${year}-${String(monthIndex0 + 1).padStart(2, '0')}`;
   const firstDayMs = Date.UTC(year, monthIndex0, 1);
   const lastDayMs = Date.UTC(year, monthIndex0 + 1, 0);
@@ -479,7 +487,7 @@ export function buildCalendarMonth(
 
     // Weekly summary across all 7 days of the week
     const closedInWeek = trades.filter((t) => {
-      if ((!includeDemo && t.is_demo) || t.status !== 'CLOSED' || !t.exit_date) return false;
+      if (!isTradeAllowed(t) || t.status !== 'CLOSED' || !t.exit_date) return false;
       const exIso = t.exit_date.slice(0, 10);
       return exIso >= weekStartIso && exIso <= weekEndIso;
     });
@@ -491,7 +499,7 @@ export function buildCalendarMonth(
     let peakDeployedUsd = 0;
     for (const day of allDays) {
       const activeToday = tradeSpans.filter(
-        ({ trade, span }) => (includeDemo || !trade.is_demo) && span.startIso <= day.iso && span.endIso >= day.iso
+        ({ trade, span }) => isTradeAllowed(trade) && span.startIso <= day.iso && span.endIso >= day.iso
       );
       if (activeToday.length > peakConcurrent) {
         peakConcurrent = activeToday.length;
@@ -526,7 +534,7 @@ export function buildCalendarMonth(
   const monthEndIso = formatUtcMsToIso(lastDayMs);
 
   const closedInMonth = trades.filter((t) => {
-    if ((!includeDemo && t.is_demo) || t.status !== 'CLOSED' || !t.exit_date) return false;
+    if (!isTradeAllowed(t) || t.status !== 'CLOSED' || !t.exit_date) return false;
     const exIso = t.exit_date.slice(0, 10);
     return exIso >= monthStartIso && exIso <= monthEndIso;
   });
@@ -539,7 +547,7 @@ export function buildCalendarMonth(
     closedInMonth.length > 0 ? Math.round((winCount / closedInMonth.length) * 100) : 0;
 
   const openedCount = trades.filter((t) => {
-    if (!includeDemo && t.is_demo) return false;
+    if (!isTradeAllowed(t)) return false;
     const enIso = (t.entry_date || '').slice(0, 10);
     return enIso >= monthStartIso && enIso <= monthEndIso;
   }).length;
@@ -557,7 +565,7 @@ export function buildCalendarMonth(
   for (let ms = firstDayMs; ms <= lastDayMs; ms += MS_PER_DAY) {
     const iso = formatUtcMsToIso(ms);
     const activeToday = tradeSpans.filter(
-      ({ trade, span }) => (includeDemo || !trade.is_demo) && span.startIso <= iso && span.endIso >= iso
+      ({ trade, span }) => isTradeAllowed(trade) && span.startIso <= iso && span.endIso >= iso
     );
     if (activeToday.length > peakConcurrentInMonth) {
       peakConcurrentInMonth = activeToday.length;
@@ -606,7 +614,7 @@ export function buildCalendarMonth(
   const overlappingInMonth = tradeSpans
     .filter(
       ({ trade, span }) =>
-        (includeDemo || !trade.is_demo) && span.startIso <= monthEndIso && span.endIso >= monthStartIso
+        isTradeAllowed(trade) && span.startIso <= monthEndIso && span.endIso >= monthStartIso
     )
     .map(({ trade }) => trade);
 
@@ -622,7 +630,7 @@ export function buildCalendarMonth(
 
   // Strategy discipline & patience metrics
   const openedInMonth = trades.filter((t) => {
-    if (!includeDemo && t.is_demo) return false;
+    if (!isTradeAllowed(t)) return false;
     const enIso = (t.entry_date || '').slice(0, 10);
     return enIso >= monthStartIso && enIso <= monthEndIso;
   });
@@ -721,11 +729,16 @@ export function buildRecentMonthsPnl(
   endMonthIndex0: number,
   trades: Trade[],
   count = 6,
-  options: { includeDemo?: boolean } = {}
+  options: { includeDemo?: boolean; includePaper?: boolean } = {}
 ): RecentMonthPnl[] {
   const includeDemo = Boolean(options.includeDemo);
+  const includePaper = Boolean(options.includePaper);
   const eligibleClosed = trades.filter(
-    (t) => (includeDemo || !t.is_demo) && t.status === 'CLOSED' && Boolean(t.exit_date)
+    (t) =>
+      (includeDemo || !t.is_demo) &&
+      (includePaper || !t.is_paper) &&
+      t.status === 'CLOSED' &&
+      Boolean(t.exit_date)
   );
   const results: RecentMonthPnl[] = [];
 
@@ -908,9 +921,10 @@ export interface MonthActivityMap {
 export function buildMonthActivityMap(
   trades: Trade[],
   todayIso: string,
-  options: { includeDemo?: boolean } = {}
+  options: { includeDemo?: boolean; includePaper?: boolean } = {}
 ): MonthActivityMap {
   const includeDemo = Boolean(options.includeDemo);
+  const includePaper = Boolean(options.includePaper);
   const byMonth = new Map<string, MonthActivityEntry>();
   const yearsSet = new Set<number>();
   let earliestIso = '';
@@ -926,7 +940,7 @@ export function buildMonthActivityMap(
   };
 
   for (const t of trades) {
-    if (!includeDemo && t.is_demo) continue;
+    if ((!includeDemo && t.is_demo) || (!includePaper && t.is_paper)) continue;
     const span = getEffectiveTradeSpan(t, todayIso);
     if (!earliestIso || span.startIso < earliestIso) earliestIso = span.startIso;
     const endCandidate = (t.exit_date || t.entry_date || span.endIso).slice(0, 10);

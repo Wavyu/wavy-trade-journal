@@ -1,8 +1,11 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import net from 'node:net';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+
+const require = createRequire(import.meta.url);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -60,8 +63,27 @@ async function allocateTwoFreePorts() {
 }
 
 function resolveElectronBinary() {
+  try {
+    const resolved = require('electron');
+    if (typeof resolved === 'string' && fs.existsSync(resolved)) {
+      return resolved;
+    }
+  } catch {
+    // Fall back to manual path checks
+  }
   const winBin = path.join(ROOT_DIR, 'node_modules', 'electron', 'dist', 'electron.exe');
   if (fs.existsSync(winBin)) return winBin;
+  const macBin = path.join(
+    ROOT_DIR,
+    'node_modules',
+    'electron',
+    'dist',
+    'Electron.app',
+    'Contents',
+    'MacOS',
+    'Electron'
+  );
+  if (fs.existsSync(macBin)) return macBin;
   const unixBin = path.join(ROOT_DIR, 'node_modules', 'electron', 'dist', 'electron');
   if (fs.existsSync(unixBin)) return unixBin;
   throw new Error('Electron binary not found in node_modules/electron. Run "npm install" first.');

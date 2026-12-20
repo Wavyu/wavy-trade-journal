@@ -13,12 +13,15 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { getLocalTodayIso } from '../lib/calendar';
 import { getBlurClass, usePrivacy } from '../lib/privacy';
 import {
+  addTradingDays,
   calcDaysHeld,
   calcDistancePct,
   calcLiveR,
   calcUnrealizedPnl,
+  formatDateEu,
   formatMoney,
   formatPct,
   formatPrice,
@@ -32,6 +35,8 @@ interface ActiveTradesViewProps {
   portfolio?: PortfolioSummary | null;
   showExamples?: boolean;
   onToggleExamples?: () => void;
+  showPaperTrades?: boolean;
+  onTogglePaperTrades?: () => void;
   onRefresh: () => Promise<void>;
   onNewTrade: () => void;
   onEditTrade: (trade: Trade) => void;
@@ -134,6 +139,8 @@ function ActiveTradeCard({
       className={`glass-panel glass-panel-hover rounded-xl p-5 ${
         hasEmaTrigger || hitStop
           ? '!border-[#FF453A]/50'
+          : trade.is_paper
+          ? '!border-dashed !border-[#A78BFA]/35'
           : trade.is_demo
           ? '!border-dashed !border-white/15'
           : ''
@@ -206,6 +213,14 @@ function ActiveTradeCard({
             <span className="rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[11px] font-medium text-[#A1A1AA]">
               DD {trade.dd_score}/10 · {trade.dd_score >= 6 ? 'Holdable' : 'Momentum'}
             </span>
+            {trade.is_paper && (
+              <span
+                className="rounded-md border border-[#A78BFA]/40 bg-[#A78BFA]/15 px-2 py-0.5 text-[11px] font-medium text-[#C4B5FD]"
+                title="Paper Trade — excluded from real portfolio capital, buying power, open risk, and IBKR sync"
+              >
+                Paper Trade
+              </span>
+            )}
             {trade.is_demo && (
               <span
                 className="rounded-md border border-white/[0.12] bg-white/[0.06] px-2 py-0.5 text-[11px] font-medium text-[#F5F5F7]"
@@ -219,6 +234,31 @@ function ActiveTradeCard({
             {trade.company_name || trade.ticker} · {trade.sector} · {trade.timeframe} · Beta{' '}
             <span className="text-[#D4D4D8] tabular-nums">{trade.beta_1y.toFixed(2)}</span>
           </p>
+          {trade.is_paper && (trade.skip_reason || trade.review_due_date) && (
+            <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px]">
+              {trade.skip_reason && (
+                <span className="rounded border border-[#A78BFA]/25 bg-[#A78BFA]/[0.08] px-2 py-0.5 text-[#D8B4FE]">
+                  {trade.skip_reason}
+                </span>
+              )}
+              {(() => {
+                const due = trade.review_due_date || addTradingDays(trade.entry_date, 10);
+                if (!due) return null;
+                const isDue = due <= getLocalTodayIso();
+                return (
+                  <span
+                    className={`tabular-nums ${
+                      isDue && !trade.skip_verdict ? 'font-medium text-[#E5B84B]' : 'text-[#8E8E93]'
+                    }`}
+                  >
+                    {isDue && !trade.skip_verdict
+                      ? `10d revisit due (${formatDateEu(due)})`
+                      : `Revisit ${formatDateEu(due)}`}
+                  </span>
+                );
+              })()}
+            </div>
+          )}
         </div>
 
         {/* Live P&L + Inline Current Price */}
@@ -268,7 +308,7 @@ function ActiveTradeCard({
                   (≈ {formatMoney(toBaseAmount(trade.remaining_shares * trade.entry_price, trade.fx_rate_to_base), baseCurrency, false, 0)})
                 </span>
               )}{' '}
-              {trade.is_demo ? '(demo)' : 'deployed'}
+              {trade.is_demo ? '(demo)' : trade.is_paper ? '(paper)' : 'deployed'}
             </div>
           </div>
         </div>
@@ -489,6 +529,8 @@ export function ActiveTradesView({
   portfolio,
   showExamples: controlledShowExamples,
   onToggleExamples,
+  showPaperTrades: controlledShowPaperTrades,
+  onTogglePaperTrades,
   onRefresh,
   onNewTrade,
   onEditTrade,
@@ -501,10 +543,14 @@ export function ActiveTradesView({
   const [localShowExamples, setLocalShowExamples] = useState(false);
   const showExamples = controlledShowExamples ?? localShowExamples;
   const toggleShowExamples = onToggleExamples ?? (() => setLocalShowExamples((v) => !v));
+  const [localShowPaperTrades, setLocalShowPaperTrades] = useState(false);
+  const showPaperTrades = controlledShowPaperTrades ?? localShowPaperTrades;
+  const toggleShowPaperTrades = onTogglePaperTrades ?? (() => setLocalShowPaperTrades((v) => !v));
   const [refreshingPrices, setRefreshingPrices] = useState(false);
   const [refreshStatus, setRefreshStatus] = useState<string | null>(null);
   const allActiveTrades = trades.filter((t) => t.status === 'OPEN' || t.status === 'PARTIAL');
-  const realActiveTrades = allActiveTrades.filter((t) => !t.is_demo);
+  const realActiveTrades = allActiveTrades.filter((t) => !t.is_demo && !t.is_paper);
+  const paperActiveTrades = allActiveTrades.filter((t) => t.is_paper && !t.is_demo);
   const demoActiveTrades = allActiveTrades.filter((t) => t.is_demo);
 
   const handleRefreshLivePrices = async () => {
@@ -531,7 +577,7 @@ export function ActiveTradesView({
     }
   };
 
-  if (realActiveTrades.length === 0 && demoActiveTrades.length === 0) {
+  if (realActiveTrades.length === 0 && paperActiveTrades.length === 0 && demoActiveTrades.length === 0) {
     return (
       <div className="glass-panel rounded-xl p-12 text-center">
         <TrendingUp className="mx-auto h-9 w-9 text-[#8E8E93]" />
@@ -617,6 +663,46 @@ export function ActiveTradesView({
           </div>
         )}
       </div>
+
+      {paperActiveTrades.length > 0 && (
+        <div className="space-y-3 border-t border-white/[0.08] pt-6">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold tracking-tight text-[#C4B5FD]">
+                Paper Trades ({paperActiveTrades.length})
+              </h2>
+              <p className="text-xs text-[#8E8E93]">
+                Simulated setups &amp; passed trades tracked for 10-trading-day revisit — excluded from real portfolio capital, open risk, and IBKR sync.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={toggleShowPaperTrades}
+              className="btn-pro-ghost px-3 py-1.5 text-xs"
+            >
+              {showPaperTrades ? 'Hide Paper Trades' : 'Show Paper Trades'}
+            </button>
+          </div>
+
+          {showPaperTrades && (
+            <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+              {paperActiveTrades.map((trade) => (
+                <ActiveTradeCard
+                  key={trade.id}
+                  trade={trade}
+                  baseCurrency={baseCurrency}
+                  onRefresh={onRefresh}
+                  onEditTrade={onEditTrade}
+                  onPartialExit={onPartialExit}
+                  onBuyback={onBuyback}
+                  onCloseTrade={onCloseTrade}
+                  onPreviewChart={onPreviewChart}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {demoActiveTrades.length > 0 && (
         <div className="space-y-3 border-t border-white/[0.08] pt-6">

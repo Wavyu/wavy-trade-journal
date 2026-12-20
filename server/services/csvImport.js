@@ -193,6 +193,22 @@ export function parseFlexibleDate(raw, { preferDayFirst = false } = {}) {
     return { isoDate, sortKey: `${isoDate}T${time}` };
   }
 
+  // DD-MM-YYYY [HH:MM[:SS]] (common in Swissquote exports)
+  m = /^(\d{1,2})-(\d{1,2})-(\d{4})(?:[T ;,]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/.exec(s);
+  if (m) {
+    const first = Number(m[1]);
+    const second = Number(m[2]);
+    let dayFirst = preferDayFirst;
+    if (first > 12) dayFirst = true;
+    else if (second > 12) dayFirst = false;
+
+    const dd = String(dayFirst ? first : second).padStart(2, '0');
+    const mm = String(dayFirst ? second : first).padStart(2, '0');
+    const isoDate = `${m[3]}-${mm}-${dd}`;
+    const time = m[4] ? `${m[4].padStart(2, '0')}:${m[5]}:${m[6] || '00'}` : '00:00:00';
+    return { isoDate, sortKey: `${isoDate}T${time}` };
+  }
+
   // DD.MM.YYYY [HH:MM[:SS]]
   m = /^(\d{1,2})\.(\d{1,2})\.(\d{4})(?:[T ;,]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/.exec(s);
   if (m) {
@@ -431,6 +447,7 @@ function parseIbkrActivityStatement(rows, defaultBaseCurrency) {
 function detectBrokerFromHeaders(headers, brokerHint = 'auto') {
   if (brokerHint === 'wtj') return 'wtj_csv';
   if (brokerHint === 'ibkr') return 'ibkr_flex';
+  if (brokerHint === 'swissquote') return 'swissquote';
   if (brokerHint === 'traderepublic') return 'traderepublic';
 
   const norms = new Set(headers.map(normHeader));
@@ -458,6 +475,29 @@ function detectBrokerFromHeaders(headers, brokerHint = 'auto') {
     (norms.has('tradeprice') || norms.has('trade price') || norms.has('ibcommission') || norms.has('fifopnlrealized'))
   ) {
     return 'ibkr_flex';
+  }
+
+  // Swissquote CSV (EN / FR / DE / IT transaction history exports)
+  // Check before Trade Republic so German Swissquote (Datum + ISIN + Anzahl) isn't misclassified as TR.
+  const hasSwissquoteTx =
+    norms.has('transaction') || norms.has('transaktion') || norms.has('transazione');
+  const hasSwissquoteSpecific =
+    norms.has('order #') ||
+    norms.has('ordre #') ||
+    norms.has('auftrag #') ||
+    norms.has('ordine #') ||
+    norms.has('unit price') ||
+    norms.has('prix unitaire') ||
+    norms.has('stückpreis') ||
+    norms.has('stueckpreis') ||
+    norms.has('prezzo unitario') ||
+    norms.has('accrued interest') ||
+    norms.has('intérêts courus') ||
+    norms.has('interets courus') ||
+    norms.has('marchzinsen') ||
+    norms.has('interessi maturati');
+  if (hasSwissquoteTx && hasSwissquoteSpecific) {
+    return 'swissquote';
   }
 
   // Trade Republic CSV (German or English, official / pytr / statement exports)
@@ -491,18 +531,22 @@ function parseSideFromValue(rawSide, rawQty, rawAmount) {
   const s = normHeader(rawSide);
   if (s) {
     if (
-      /^(sell|s|sld|short|verkauf|verkaufen|market sell|limit sell|stop sell|close|schließung)$/.test(s) ||
+      /^(sell|s|sld|short|verkauf|verkaufen|vente|vendre|vendita|market sell|limit sell|stop sell|vente au marché|vente au marche|vente limite|close|schließung)$/.test(s) ||
       s.includes('sell') ||
-      s.includes('verkauf')
+      s.includes('verkauf') ||
+      s.includes('vente') ||
+      s.includes('vendita')
     ) {
       return 'SELL';
     }
     if (
-      /^(buy|b|bot|long|kauf|kaufen|sparplan|sparplanausführung|savings plan|savings plan execution|market buy|limit buy|stop buy|eröffnung|purchase)$/.test(
+      /^(buy|b|bot|long|kauf|kaufen|achat|acheter|acquisto|sparplan|sparplanausführung|savings plan|savings plan execution|market buy|limit buy|stop buy|achat au marché|achat au marche|achat limite|eröffnung|purchase)$/.test(
         s
       ) ||
       s.includes('buy') ||
       s.includes('kauf') ||
+      s.includes('achat') ||
+      s.includes('acquisto') ||
       s.includes('sparplan') ||
       s.includes('savings plan')
     ) {
@@ -528,14 +572,37 @@ function isNonTradeRowType(rawType) {
   if (!s) return false;
   return (
     s.includes('dividend') ||
+    s.includes('coupon') ||
     s.includes('interest') ||
+    s.includes('intérêt') ||
+    s.includes('interet') ||
     s.includes('zinsen') ||
     s.includes('deposit') ||
+    s.includes('dépôt') ||
+    s.includes('depot ') ||
+    s === 'depot' ||
     s.includes('einzahlung') ||
+    s.includes('versement') ||
     s.includes('withdrawal') ||
+    s.includes('retrait') ||
     s.includes('auszahlung') ||
+    s.includes('paiement') ||
+    s.includes('virement') ||
+    s.includes('custody') ||
+    s.includes('frais de garde') ||
+    s.includes('droit de garde') ||
+    s.includes('depotgebühr') ||
+    s.includes('depotgebuehr') ||
+    s.includes('forex') ||
+    s.includes('devisen') ||
+    s === 'change' ||
+    s.includes('change ') ||
     s.includes('tax') ||
+    s.includes('impôt') ||
+    s.includes('impot') ||
     s.includes('steuer') ||
+    s.includes('timbre') ||
+    s.includes('stamp duty') ||
     s.includes('saveback') ||
     s.includes('round up') ||
     s.includes('card') ||
@@ -545,8 +612,14 @@ function isNonTradeRowType(rawType) {
     s === 'fee' ||
     s === 'gebühr' ||
     s === 'fees' ||
+    s === 'frais' ||
+    s === 'commission' ||
     s === 'cash' ||
-    s === 'transfer'
+    s.includes('transfer') ||
+    s.includes('crédit') ||
+    s.includes('credit') ||
+    s.includes('débit') ||
+    s.includes('debit')
   );
 }
 
@@ -597,6 +670,7 @@ function buildSuggestedColumnMap(headers, brokerType, overrideMap = {}) {
       'tradedate',
       'datum',
       'date',
+      'data',
       'activity date',
       'execution date',
       'zeitpunkt',
@@ -609,6 +683,9 @@ function buildSuggestedColumnMap(headers, brokerType, overrideMap = {}) {
       'buysell',
       'buy sell',
       'side',
+      'transaction',
+      'transaktion',
+      'transazione',
       'action',
       'type',
       'typ',
@@ -619,6 +696,8 @@ function buildSuggestedColumnMap(headers, brokerType, overrideMap = {}) {
     ]),
     symbol: findHeader(headers, [
       'symbol',
+      'symbole',
+      'simbolo',
       'ticker',
       'instrument',
       'stock',
@@ -632,6 +711,8 @@ function buildSuggestedColumnMap(headers, brokerType, overrideMap = {}) {
       'bezeichnung',
       'product',
       'name',
+      'nom',
+      'nome',
       'asset',
       'description',
       'beschreibung',
@@ -639,6 +720,9 @@ function buildSuggestedColumnMap(headers, brokerType, overrideMap = {}) {
     ]),
     shares: findHeader(headers, [
       'quantity',
+      'quantité',
+      'quantite',
+      'quantità',
       'qty',
       'shares',
       'no. of shares',
@@ -655,8 +739,15 @@ function buildSuggestedColumnMap(headers, brokerType, overrideMap = {}) {
       'tradeprice',
       'trade price',
       't. price',
+      'unit price',
+      'prix unitaire',
+      'stückpreis',
+      'stueckpreis',
+      'prezzo unitario',
       'price / share',
       'price',
+      'prix',
+      'preis',
       'kurs',
       'ausführungskurs',
       'koers',
@@ -666,9 +757,13 @@ function buildSuggestedColumnMap(headers, brokerType, overrideMap = {}) {
       'entry price',
     ]),
     total: findHeader(headers, [
+      'net amount',
+      'montant net',
+      'nettobetrag',
+      'importo netto',
       'total',
       'amount',
-      'net amount',
+      'montant',
       'proceeds',
       'betrag',
       'gesamtbetrag',
@@ -686,6 +781,12 @@ function buildSuggestedColumnMap(headers, brokerType, overrideMap = {}) {
       'fees_usd',
       'fees',
       'fee',
+      'costs',
+      'coûts',
+      'couts',
+      'kosten',
+      'costi',
+      'frais',
       'gebühren',
       'gebühr',
       'ordergebühr',
@@ -695,7 +796,9 @@ function buildSuggestedColumnMap(headers, brokerType, overrideMap = {}) {
       'currencyprimary',
       'currency (price / share)',
       'currency',
+      'devise',
       'währung',
+      'valuta',
       'ccy',
     ]),
     fxRate: findHeader(headers, ['fxratetobase', 'fx_rate_to_base', 'fx rate', 'exchange rate']),
@@ -709,7 +812,18 @@ function buildSuggestedColumnMap(headers, brokerType, overrideMap = {}) {
       'result',
       'g/v',
     ]),
-    tradeId: findHeader(headers, ['tradeid', 'trade id', 'ibexecid', 'exec id', 'order id', 'id']),
+    tradeId: findHeader(headers, [
+      'tradeid',
+      'trade id',
+      'ibexecid',
+      'exec id',
+      'order #',
+      'ordre #',
+      'auftrag #',
+      'ordine #',
+      'order id',
+      'id',
+    ]),
     assetClass: findHeader(headers, ['assetclass', 'asset class', 'asset category', 'kategorie']),
     note: findHeader(headers, ['notiz', 'note', 'notes', 'dd_notes', 'comment']),
     // Summary columns
@@ -741,8 +855,13 @@ function buildSuggestedColumnMap(headers, brokerType, overrideMap = {}) {
 function parseFlatTableCsv(headers, dataRows, brokerHint, overrideMap, defaultBaseCurrency) {
   const detectedBroker = detectBrokerFromHeaders(headers, brokerHint);
   const colMap = buildSuggestedColumnMap(headers, detectedBroker, overrideMap);
-  const preferDayFirst = detectedBroker === 'traderepublic';
-  const defaultCurrency = detectedBroker === 'traderepublic' ? 'EUR' : defaultBaseCurrency;
+  const preferDayFirst = detectedBroker === 'traderepublic' || detectedBroker === 'swissquote';
+  const defaultCurrency =
+    detectedBroker === 'traderepublic'
+      ? 'EUR'
+      : detectedBroker === 'swissquote'
+      ? 'CHF'
+      : defaultBaseCurrency;
 
   const rawObjs = dataRows.map((vals) => buildRowObject(headers, vals));
 
@@ -960,14 +1079,19 @@ function parseFlatTableCsv(headers, dataRows, brokerHint, overrideMap, defaultBa
     const rawFx = colMap.fxRate ? parseLocalizedNumber(obj[colMap.fxRate]) : null;
     const fxRateToBase = currency === defaultBaseCurrency ? 1 : rawFx && rawFx > 0 ? rawFx : null;
     const realizedPnl = colMap.realizedPnl ? parseLocalizedNumber(obj[colMap.realizedPnl]) : null;
-    const explicitId = colMap.tradeId ? String(obj[colMap.tradeId] || '').trim() : '';
+    const rawExplicitId = colMap.tradeId ? String(obj[colMap.tradeId] || '').trim() : '';
+    const explicitId = rawExplicitId && rawExplicitId !== '-' && rawExplicitId !== '--' ? rawExplicitId : '';
 
     const fp = `${detectedBroker}:${parsedDate.isoDate}:${symbol}:${side}:${shares.toFixed(6)}:${price.toFixed(4)}`;
     const occ = (occurrenceCounts.get(fp) || 0) + 1;
     occurrenceCounts.set(fp, occ);
 
     fills.push({
-      externalId: explicitId || `${fp}#${occ}`,
+      externalId: explicitId
+        ? detectedBroker === 'ibkr_flex'
+          ? explicitId
+          : `${detectedBroker}:${explicitId}${occ > 1 ? `#${occ}` : ''}`
+        : `${fp}#${occ}`,
       symbol,
       isin,
       companyName: companyName || symbol,
@@ -987,6 +1111,7 @@ function parseFlatTableCsv(headers, dataRows, brokerHint, overrideMap, defaultBa
 
   const labels = {
     ibkr_flex: 'Interactive Brokers (Flex CSV)',
+    swissquote: 'Swissquote CSV',
     traderepublic: 'Trade Republic CSV',
     generic_executions: 'Broker Execution CSV',
   };
@@ -1405,10 +1530,10 @@ export async function previewCsvImport(db, options = {}) {
     );
   }
 
-  // Duplicate detection against existing non-demo trades
+  // Duplicate detection against existing non-demo, non-paper real trades
   const existingTrades = db
     .prepare(
-      'SELECT id, ticker, entry_date, exit_date, entry_price, shares, position_size_usd, ibkr_trade_ids FROM trades WHERE COALESCE(is_demo, 0) = 0'
+      'SELECT id, ticker, entry_date, exit_date, entry_price, shares, position_size_usd, ibkr_trade_ids FROM trades WHERE COALESCE(is_demo, 0) = 0 AND COALESCE(is_paper, 0) = 0'
     )
     .all();
 

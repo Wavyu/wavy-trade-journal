@@ -54,6 +54,43 @@ function normalizeIsoDate(raw) {
   return new Date().toISOString().slice(0, 10);
 }
 
+export function addTradingDaysIso(isoDate, tradingDays = 10) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(isoDate || '').trim());
+  if (!match) return null;
+  const dt = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])));
+  if (Number.isNaN(dt.getTime())) return null;
+  let remaining = Math.max(0, Math.round(Number(tradingDays) || 0));
+  while (remaining > 0) {
+    dt.setUTCDate(dt.getUTCDate() + 1);
+    const day = dt.getUTCDay();
+    if (day !== 0 && day !== 6) remaining -= 1;
+  }
+  return dt.toISOString().slice(0, 10);
+}
+
+function normalizePlanFollowed(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (raw === true || raw === 1 || raw === '1' || raw === 'true') return 1;
+  if (raw === false || raw === 0 || raw === '0' || raw === 'false') return 0;
+  return null;
+}
+
+function normalizeSkipVerdict(raw) {
+  if (raw === null || raw === undefined || raw === '') return { ok: true, value: null };
+  const clean = String(raw).trim().toUpperCase();
+  if (clean === 'GOOD_PASS' || clean === 'MISSED_OPPORTUNITY') {
+    return { ok: true, value: clean };
+  }
+  return { ok: false, value: null };
+}
+
+function normalizeOptionalIsoDate(raw) {
+  if (raw === null || raw === undefined || String(raw).trim() === '') return { ok: true, value: null };
+  const trimmed = String(raw).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return { ok: true, value: trimmed };
+  return { ok: false, value: null };
+}
+
 export function calcPlannedRiskUsd(entryPrice, stopLossPrice, positionSizeUsd) {
   const entry = Number(entryPrice);
   const stop = Number(stopLossPrice);
@@ -110,6 +147,25 @@ router.post('/', (req, res) => {
     ? Number(b.stop_loss_price)
     : Number((entryPrice * 0.95).toFixed(4));
 
+  const isPaper = toSqlBool(b.is_paper);
+  const planFollowed = normalizePlanFollowed(b.plan_followed);
+  const skipReason = String(b.skip_reason || '').trim();
+  const verdictCheck = normalizeSkipVerdict(b.skip_verdict);
+  if (!verdictCheck.ok) {
+    return res.status(400).json({ error: 'skip_verdict must be GOOD_PASS, MISSED_OPPORTUNITY, or null' });
+  }
+  const dueDateCheck = normalizeOptionalIsoDate(b.review_due_date);
+  if (!dueDateCheck.ok) {
+    return res.status(400).json({ error: 'review_due_date must be YYYY-MM-DD' });
+  }
+  const reviewDueDate =
+    dueDateCheck.value !== null
+      ? dueDateCheck.value
+      : isPaper
+      ? addTradingDaysIso(entryDate, 10)
+      : null;
+  const skipReviewNotes = String(b.skip_review_notes || '').trim();
+
   const now = new Date().toISOString();
 
   const info = db.prepare(`
@@ -127,7 +183,8 @@ router.post('/', (req, res) => {
       exit_date, exit_price, realized_pnl_usd, realized_pnl_pct, r_multiple,
       exit_reason, sold_too_early, reversed_after_exit,
       dd_notes, reddit_key_stats, team_checked, lessons_learned,
-      entry_chart_path, exit_chart_path, is_demo, created_at, updated_at
+      entry_chart_path, exit_chart_path, is_demo, is_paper, plan_followed,
+      skip_reason, review_due_date, skip_verdict, skip_review_notes, created_at, updated_at
     ) VALUES (
       ?, ?, ?, ?, ?, ?, 'OPEN', ?,
       ?, ?, ?, ?, ?, ?, ?, ?, ?,
@@ -142,7 +199,8 @@ router.post('/', (req, res) => {
       NULL, NULL, 0, 0, 0,
       NULL, 0, 0,
       ?, ?, ?, ?,
-      ?, ?, ?, ?, ?
+      ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?, ?
     )
   `).run(
     ticker,
@@ -200,6 +258,12 @@ router.post('/', (req, res) => {
     b.entry_chart_path ? String(b.entry_chart_path) : null,
     b.exit_chart_path ? String(b.exit_chart_path) : null,
     toSqlBool(b.is_demo),
+    isPaper,
+    planFollowed,
+    skipReason,
+    reviewDueDate,
+    verdictCheck.value,
+    skipReviewNotes,
     now,
     now
   );
@@ -309,6 +373,42 @@ router.put('/:id', (req, res) => {
   const nextFxRateToBase =
     nextCurrency === baseCurrency ? 1 : Number.isFinite(rawNextFx) && rawNextFx > 0 ? rawNextFx : 1;
 
+  const nextEntryDate = b.entry_date !== undefined ? normalizeIsoDate(b.entry_date) : String(existing.entry_date);
+  const nextIsPaper = b.is_paper !== undefined ? toSqlBool(b.is_paper) : Number(existing.is_paper ? 1 : 0);
+  if (nextIsPaper && existing.ibkr_source) {
+    return res.status(400).json({ error: 'Cannot mark an IBKR-synced real trade as a paper trade' });
+  }
+  const nextPlanFollowed =
+    b.plan_followed !== undefined ? normalizePlanFollowed(b.plan_followed) : existing.plan_followed ?? null;
+  const nextSkipReason =
+    b.skip_reason !== undefined ? String(b.skip_reason || '').trim() : String(existing.skip_reason ?? '');
+
+  let nextReviewDueDate = existing.review_due_date ?? null;
+  if (b.review_due_date !== undefined) {
+    const dueCheck = normalizeOptionalIsoDate(b.review_due_date);
+    if (!dueCheck.ok) {
+      return res.status(400).json({ error: 'review_due_date must be YYYY-MM-DD' });
+    }
+    nextReviewDueDate = dueCheck.value;
+  } else if (nextIsPaper && !nextReviewDueDate) {
+    nextReviewDueDate = addTradingDaysIso(nextEntryDate, 10);
+  } else if (!nextIsPaper && b.is_paper !== undefined) {
+    nextReviewDueDate = null;
+  }
+
+  let nextSkipVerdict = existing.skip_verdict ?? null;
+  if (b.skip_verdict !== undefined) {
+    const verdictCheck = normalizeSkipVerdict(b.skip_verdict);
+    if (!verdictCheck.ok) {
+      return res.status(400).json({ error: 'skip_verdict must be GOOD_PASS, MISSED_OPPORTUNITY, or null' });
+    }
+    nextSkipVerdict = verdictCheck.value;
+  }
+  const nextSkipReviewNotes =
+    b.skip_review_notes !== undefined
+      ? String(b.skip_review_notes || '').trim()
+      : String(existing.skip_review_notes ?? '');
+
   db.prepare(`
     UPDATE trades SET
       ticker = ?, company_name = ?, currency = ?, fx_rate_to_base = ?, sector = ?, correlation_group = ?, timeframe = ?,
@@ -324,7 +424,8 @@ router.put('/:id', (req, res) => {
       r_multiple = ?,
       dd_notes = ?, reddit_key_stats = ?, team_checked = ?, lessons_learned = ?,
       sold_too_early = ?, reversed_after_exit = ?,
-      entry_chart_path = ?, exit_chart_path = ?, is_demo = ?, updated_at = ?
+      entry_chart_path = ?, exit_chart_path = ?, is_demo = ?, is_paper = ?, plan_followed = ?,
+      skip_reason = ?, review_due_date = ?, skip_verdict = ?, skip_review_notes = ?, updated_at = ?
     WHERE id = ?
   `).run(
     nextTicker,
@@ -334,7 +435,7 @@ router.put('/:id', (req, res) => {
     String(b.sector ?? existing.sector ?? '').trim(),
     String(b.correlation_group ?? existing.correlation_group ?? '').trim(),
     String(b.timeframe ?? existing.timeframe),
-    b.entry_date !== undefined ? normalizeIsoDate(b.entry_date) : String(existing.entry_date),
+    nextEntryDate,
     nextEntryPrice,
     nextPlannedEntryPrice,
     nextCurrentPrice,
@@ -387,6 +488,12 @@ router.put('/:id', (req, res) => {
     b.entry_chart_path !== undefined ? (b.entry_chart_path ? String(b.entry_chart_path) : null) : existing.entry_chart_path,
     b.exit_chart_path !== undefined ? (b.exit_chart_path ? String(b.exit_chart_path) : null) : existing.exit_chart_path,
     toSqlBool(b.is_demo !== undefined ? b.is_demo : existing.is_demo),
+    nextIsPaper,
+    nextPlanFollowed,
+    nextSkipReason,
+    nextReviewDueDate,
+    nextSkipVerdict,
+    nextSkipReviewNotes,
     now,
     id
   );
@@ -556,6 +663,7 @@ router.post('/:id/close', (req, res) => {
     exit_reason = 'Reversal Warning Sign',
     sold_too_early = false,
     reversed_after_exit = false,
+    plan_followed,
     lessons_learned,
     exit_chart_path,
     exit_fees_usd,
@@ -597,6 +705,8 @@ router.post('/:id/close', (req, res) => {
   const plannedRiskUsd = calcPlannedRiskUsd(trade.entry_price, trade.stop_loss_price, totalCapitalAllocated);
   const rMultiple = Number((totalRealizedPnl / plannedRiskUsd).toFixed(2));
   const nextLessons = lessons_learned !== undefined ? String(lessons_learned) : String(trade.lessons_learned || '');
+  const nextPlanFollowed =
+    plan_followed !== undefined ? normalizePlanFollowed(plan_followed) : trade.plan_followed ?? null;
   const now = new Date().toISOString();
 
   db.prepare(`
@@ -614,6 +724,7 @@ router.post('/:id/close', (req, res) => {
       exit_reason = ?,
       sold_too_early = ?,
       reversed_after_exit = ?,
+      plan_followed = ?,
       lessons_learned = ?,
       exit_chart_path = ?,
       updated_at = ?
@@ -630,6 +741,7 @@ router.post('/:id/close', (req, res) => {
     String(exit_reason),
     toSqlBool(sold_too_early),
     toSqlBool(reversed_after_exit),
+    nextPlanFollowed,
     nextLessons,
     exit_chart_path !== undefined ? (exit_chart_path ? String(exit_chart_path) : null) : trade.exit_chart_path,
     now,

@@ -25,6 +25,9 @@ export const db = new DatabaseSync(DB_PATH);
 
 db.exec(`
   PRAGMA journal_mode = WAL;
+  PRAGMA synchronous = NORMAL;
+  PRAGMA temp_store = MEMORY;
+  PRAGMA busy_timeout = 5000;
   PRAGMA foreign_keys = ON;
 
   CREATE TABLE IF NOT EXISTS portfolio_config (
@@ -122,6 +125,12 @@ db.exec(`
     entry_chart_path TEXT,
     exit_chart_path TEXT,
     is_demo INTEGER NOT NULL DEFAULT 0,
+    is_paper INTEGER NOT NULL DEFAULT 0,
+    plan_followed INTEGER,
+    skip_reason TEXT DEFAULT '',
+    review_due_date TEXT,
+    skip_verdict TEXT,
+    skip_review_notes TEXT DEFAULT '',
     ibkr_source INTEGER NOT NULL DEFAULT 0,
     ibkr_trade_ids TEXT DEFAULT '',
     created_at TEXT NOT NULL,
@@ -146,6 +155,8 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS monthly_notes (
     month_key TEXT PRIMARY KEY,
     content TEXT NOT NULL DEFAULT '',
+    rule_to_carry_forward TEXT NOT NULL DEFAULT '',
+    review_completed_at TEXT,
     updated_at TEXT NOT NULL
   );
 
@@ -190,6 +201,32 @@ if (!tradeColumns.some((col) => col.name === 'fees_estimated')) {
 }
 if (!tradeColumns.some((col) => col.name === 'planned_entry_price')) {
   db.exec(`ALTER TABLE trades ADD COLUMN planned_entry_price REAL;`);
+}
+if (!tradeColumns.some((col) => col.name === 'is_paper')) {
+  db.exec(`ALTER TABLE trades ADD COLUMN is_paper INTEGER NOT NULL DEFAULT 0;`);
+}
+if (!tradeColumns.some((col) => col.name === 'plan_followed')) {
+  db.exec(`ALTER TABLE trades ADD COLUMN plan_followed INTEGER;`);
+}
+if (!tradeColumns.some((col) => col.name === 'skip_reason')) {
+  db.exec(`ALTER TABLE trades ADD COLUMN skip_reason TEXT DEFAULT '';`);
+}
+if (!tradeColumns.some((col) => col.name === 'review_due_date')) {
+  db.exec(`ALTER TABLE trades ADD COLUMN review_due_date TEXT;`);
+}
+if (!tradeColumns.some((col) => col.name === 'skip_verdict')) {
+  db.exec(`ALTER TABLE trades ADD COLUMN skip_verdict TEXT;`);
+}
+if (!tradeColumns.some((col) => col.name === 'skip_review_notes')) {
+  db.exec(`ALTER TABLE trades ADD COLUMN skip_review_notes TEXT DEFAULT '';`);
+}
+
+const monthlyNotesColumns = db.prepare('PRAGMA table_info(monthly_notes)').all();
+if (!monthlyNotesColumns.some((col) => col.name === 'rule_to_carry_forward')) {
+  db.exec(`ALTER TABLE monthly_notes ADD COLUMN rule_to_carry_forward TEXT NOT NULL DEFAULT '';`);
+}
+if (!monthlyNotesColumns.some((col) => col.name === 'review_completed_at')) {
+  db.exec(`ALTER TABLE monthly_notes ADD COLUMN review_completed_at TEXT;`);
 }
 
 const executionColumns = db.prepare('PRAGMA table_info(trade_executions)').all();
@@ -266,6 +303,7 @@ export const TRADE_BOOL_FIELDS = [
   'reversed_after_exit',
   'team_checked',
   'is_demo',
+  'is_paper',
   'ibkr_source',
   'fees_estimated',
 ];
@@ -276,6 +314,21 @@ export function mapTradeRow(row) {
   for (const field of TRADE_BOOL_FIELDS) {
     mapped[field] = fromSqlBool(row[field]);
   }
+  mapped.plan_followed =
+    row.plan_followed === null || row.plan_followed === undefined
+      ? null
+      : fromSqlBool(row.plan_followed);
+  mapped.skip_reason = typeof row.skip_reason === 'string' ? row.skip_reason : '';
+  mapped.review_due_date =
+    typeof row.review_due_date === 'string' && row.review_due_date.trim()
+      ? row.review_due_date.trim()
+      : null;
+  mapped.skip_verdict =
+    row.skip_verdict === 'GOOD_PASS' || row.skip_verdict === 'MISSED_OPPORTUNITY'
+      ? row.skip_verdict
+      : null;
+  mapped.skip_review_notes =
+    typeof row.skip_review_notes === 'string' ? row.skip_review_notes : '';
   mapped.currency = String(row.currency || 'USD').trim().toUpperCase() || 'USD';
   const fx = Number(row.fx_rate_to_base);
   mapped.fx_rate_to_base = Number.isFinite(fx) && fx > 0 ? fx : 1;

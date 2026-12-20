@@ -6,7 +6,7 @@ export function isUpdaterConfigured(
   { isPackaged = false, resourcesPath = '' } = {}
 ) {
   if (!isPackaged) {
-    return { ok: false, reason: 'Auto-updates only run in packaged builds.' };
+    return { ok: false, reason: 'Auto-updates only run in packaged builds.', releaseUrl: null };
   }
 
   // electron-builder strips "build" from packaged app.asar/package.json and writes
@@ -23,7 +23,9 @@ export function isUpdaterConfigured(
         const owner = ownerMatch?.[1]?.trim() || '';
         const repo = repoMatch?.[1]?.trim() || '';
         if (hasProvider && ((owner && owner !== 'YOUR_GITHUB_USERNAME' && repo) || hasUrl)) {
-          return { ok: true, reason: '' };
+          const releaseUrl =
+            owner && repo ? `https://github.com/${owner}/${repo}/releases/latest` : null;
+          return { ok: true, reason: '', releaseUrl };
         }
       }
     } catch {
@@ -43,10 +45,15 @@ export function isUpdaterConfigured(
       return {
         ok: false,
         reason: 'GitHub release repo not configured yet (see RELEASE_GUIDE.md).',
+        releaseUrl: null,
       };
     }
-    return { ok: true, reason: '' };
+    const releaseUrl =
+      first.owner && first.repo
+        ? `https://github.com/${first.owner}/${first.repo}/releases/latest`
+        : null;
+    return { ok: true, reason: '', releaseUrl };
   } catch {
-    return { ok: false, reason: 'Could not read updater configuration.' };
+    return { ok: false, reason: 'Could not read updater configuration.', releaseUrl: null };
   }
 }

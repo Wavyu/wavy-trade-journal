@@ -1,4 +1,4 @@
-name: Release Windows Desktop App
+name: Release Desktop App (Windows & macOS)
 
 on:
   push:
@@ -33,7 +33,7 @@ jobs:
       - name: Build Windows NSIS installer
         run: npx electron-builder --win nsis --publish never
 
-      - name: Verify release artifacts
+      - name: Verify Windows release artifacts
         shell: pwsh
         run: |
           Remove-Item -Path "release\*__uninstaller.exe" -Force -ErrorAction SilentlyContinue
@@ -41,15 +41,82 @@ jobs:
           $exe = Get-ChildItem "release\Wavy-Trade-Journal-Setup-*.exe" | Where-Object { $_.Name -notlike "*__uninstaller*" }
           if (-not $exe) { throw "Missing installer .exe" }
 
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            release/Wavy-Trade-Journal-Setup-*.exe
+            release/Wavy-Trade-Journal-Setup-*.exe.blockmap
+            release/latest.yml
+          if-no-files-found: error
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install root dependencies
+        run: npm ci
+
+      - name: Install client dependencies
+        run: npm --prefix client ci
+
+      - name: Build client bundle
+        run: npm run build
+
+      - name: Build macOS DMG & ZIP installers (Apple Silicon + Intel)
+        env:
+          # Unsigned build by default. If you later add an Apple Developer ID certificate,
+          # remove this line and supply CSC_LINK / CSC_KEY_PASSWORD secrets instead.
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+        run: npx electron-builder --mac dmg zip --publish never
+
+      - name: Verify macOS release artifacts
+        shell: bash
+        run: |
+          ls -la release/
+          test -f release/latest-mac.yml || (echo "Missing release/latest-mac.yml" && exit 1)
+          ls release/Wavy-Trade-Journal-*-arm64.dmg >/dev/null || (echo "Missing arm64 .dmg" && exit 1)
+          ls release/Wavy-Trade-Journal-*-x64.dmg >/dev/null || (echo "Missing x64 .dmg" && exit 1)
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: |
+            release/Wavy-Trade-Journal-*.dmg
+            release/Wavy-Trade-Journal-*.zip
+            release/*.blockmap
+            release/latest-mac.yml
+          if-no-files-found: error
+
+  publish-release:
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: List combined release files
+        run: ls -la release-artifacts/
+
       - name: Publish single GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           draft: false
           generate_release_notes: true
           fail_on_unmatched_files: true
-          files: |
-            release/Wavy-Trade-Journal-Setup-*.exe
-            release/Wavy-Trade-Journal-Setup-*.exe.blockmap
-            release/latest.yml
+          files: release-artifacts/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

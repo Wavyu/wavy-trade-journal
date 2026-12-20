@@ -179,6 +179,75 @@ describe('CSV Trade History Import (IBKR, Trade Republic & Generic)', () => {
     assert.equal(previewPytr.trades[0].entryPrice, 250);
   });
 
+  it('auto-detects and imports Swissquote CSV exports in French, English, and German while skipping non-trade rows', async () => {
+    // French Swissquote export (DD-MM-YYYY HH:MM:SS, Swiss apostrophe thousands, Achat/Vente)
+    const sqFrenchCsv = [
+      'Date;Ordre #;Transaction;Symbole;Nom;ISIN;Quantité;Prix unitaire;Coûts;Intérêts courus;Montant net;Solde;Devise',
+      "05-03-2026 09:15:00;-;Dépôt;;;;;;;0.00;10'000.00;10'000.00;CHF",
+      "10-03-2026 10:22:11;100201;Achat;NESN;NESTLE N;CH0038863350;20;85.50;15.00;0.00;-1'725.00;8'275.00;CHF",
+      '20-03-2026 14:05:00;-;Dividende;NESN;NESTLE N;CH0038863350;;;;0.00;60.00;8\'335.00;CHF',
+      '31-03-2026 23:59:00;-;Frais de garde;;;;;;;0.00;-15.00;8\'320.00;CHF',
+      "12-04-2026 15:40:00;100299;Vente;NESN;NESTLE N;CH0038863350;20;92.00;15.00;0.00;1'825.00;10'145.00;CHF",
+      "14-04-2026 11:00:00;-;Crédit Forex;;;;;;;0.00;2'000.00;2'000.00;USD",
+      "15-04-2026 16:05:30;100350;Achat;AAPL;APPLE INC;US0378331005;10;210.00;9.85;0.00;-2'109.85;-109.85;USD",
+    ].join('\n');
+
+    const frPreview = await previewCsvImport(db, { csvText: sqFrenchCsv, resolveOnline: false });
+    assert.equal(frPreview.detectedBroker, 'swissquote');
+    assert.equal(frPreview.detectedBrokerLabel, 'Swissquote CSV');
+    assert.equal(frPreview.stats.skippedNonTradeRows, 4);
+    assert.equal(frPreview.trades.length, 2);
+
+    const nesn = frPreview.trades.find((t) => t.ticker === 'NESN');
+    assert.ok(nesn);
+    assert.equal(nesn.status, 'CLOSED');
+    assert.equal(nesn.entryDate, '2026-03-10');
+    assert.equal(nesn.exitDate, '2026-04-12');
+    assert.equal(nesn.shares, 20);
+    assert.equal(nesn.entryPrice, 85.5);
+    assert.equal(nesn.exitPrice, 92);
+    assert.equal(nesn.feesUsd, 30);
+    assert.equal(nesn.currency, 'CHF');
+    assert.equal(nesn.realizedPnlUsd, 130);
+
+    const aapl = frPreview.trades.find((t) => t.ticker === 'AAPL');
+    assert.ok(aapl);
+    assert.equal(aapl.status, 'OPEN');
+    assert.equal(aapl.currency, 'USD');
+    assert.equal(aapl.feesUsd, 9.85);
+
+    // English Swissquote export
+    const sqEnglishCsv = [
+      'Date;Order #;Transaction;Symbol;Name;ISIN;Quantity;Unit price;Costs;Accrued Interest;Net Amount;Balance;Currency',
+      '02-05-2026 15:30:00;200101;Buy;NVDA;NVIDIA CORP;US67066G1040;15;120.00;10.00;0.00;-1810.00;3190.00;USD',
+      '03-05-2026 00:00:00;-;Custody Fees;;;;;;;0.00;-15.00;3175.00;USD',
+      '18-05-2026 16:00:00;200144;Sell;NVDA;NVIDIA CORP;US67066G1040;15;140.00;10.00;0.00;2090.00;5265.00;USD',
+    ].join('\n');
+
+    const enPreview = await previewCsvImport(db, { csvText: sqEnglishCsv, resolveOnline: false });
+    assert.equal(enPreview.detectedBroker, 'swissquote');
+    assert.equal(enPreview.stats.skippedNonTradeRows, 1);
+    assert.equal(enPreview.trades.length, 1);
+    assert.equal(enPreview.trades[0].ticker, 'NVDA');
+    assert.equal(enPreview.trades[0].realizedPnlUsd, 300);
+    assert.equal(enPreview.trades[0].feesUsd, 20);
+
+    // German Swissquote export (must detect swissquote, NOT traderepublic)
+    const sqGermanCsv = [
+      'Datum;Auftrag #;Transaktion;Symbol;Name;ISIN;Anzahl;Stückpreis;Kosten;Marchzinsen;Nettobetrag;Saldo;Währung',
+      '01.06.2026 09:05:00;300101;Kauf;NOVN;NOVARTIS N;CH0012005267;25;96.00;12.00;0.00;-2412.00;7588.00;CHF',
+      '15.06.2026 00:00:00;-;Depotgebühren;;;;;;;0.00;-15.00;7573.00;CHF',
+    ].join('\n');
+
+    const dePreview = await previewCsvImport(db, { csvText: sqGermanCsv, resolveOnline: false });
+    assert.equal(dePreview.detectedBroker, 'swissquote');
+    assert.equal(dePreview.stats.skippedNonTradeRows, 1);
+    assert.equal(dePreview.trades.length, 1);
+    assert.equal(dePreview.trades[0].ticker, 'NOVN');
+    assert.equal(dePreview.trades[0].currency, 'CHF');
+    assert.equal(dePreview.trades[0].feesUsd, 12);
+  });
+
   it('supports arbitrary custom broker CSV via columnMap and HTTP preview/commit endpoints', async () => {
     const customCsv = [
       'Exec Day,B/S,Code,Qty,Fill,Comm,Ccy',

@@ -14,6 +14,7 @@ import importCsvRouter from './routes/importCsv.js';
 import marketRouter from './routes/market.js';
 import notesRouter from './routes/notes.js';
 import preferencesRouter from './routes/preferences.js';
+import taxRouter from './routes/tax.js';
 
 export function createApp(options = {}) {
   ensureBlankPortfolioConfig(db);
@@ -47,6 +48,7 @@ export function createApp(options = {}) {
   app.use('/api/market', marketRouter);
   app.use('/api/monthly-notes', notesRouter);
   app.use('/api/preferences', preferencesRouter);
+  app.use('/api/tax', taxRouter);
 
   app.post('/api/uploads', (req, res) => {
     const { dataUrl, filename = 'chart.png' } = req.body || {};

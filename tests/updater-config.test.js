@@ -32,10 +32,12 @@ describe('Electron Auto-Updater Configuration Detection', () => {
 
     const res = isUpdaterConfigured(appDir, { isPackaged: true, resourcesPath: resourcesDir });
     assert.equal(res.ok, true);
+    assert.equal(res.releaseUrl, 'https://github.com/Wavyu/wavy-trade-journal/releases/latest');
   });
 
   it('disables auto-updater in unpackaged dev runs', () => {
     const res = isUpdaterConfigured(tmpRoot, { isPackaged: false, resourcesPath: tmpRoot });
     assert.equal(res.ok, false);
+    assert.equal(res.releaseUrl, null);
   });
 });

@@ -2,12 +2,13 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from './lib/api';
 import { useTabCarousel } from './lib/useTabCarousel';
 import type { DesktopUpdateState } from './types/desktop';
-import type { IbkrConfigStatus, PortfolioSummary, Trade } from './types/trading';
+import type { IbkrConfigStatus, MonthlyNote, PortfolioSummary, Trade } from './types/trading';
 import { PortfolioBar, PortfolioOverviewStrip, type AppTab } from './components/PortfolioBar';
 import { EtfManagerModal } from './components/EtfManagerModal';
 import { SettingsModal } from './components/SettingsModal';
 import { OnboardingModal } from './components/OnboardingModal';
 import { NewTradeModal } from './components/NewTradeModal';
+import { MonthlyReviewModal } from './components/MonthlyReviewModal';
 import { ActiveTradesView } from './components/ActiveTradesView';
 import { CalendarView } from './components/CalendarView';
 import { TradeJournalView } from './components/TradeJournalView';
@@ -15,6 +16,7 @@ import { AnalyticsView } from './components/AnalyticsView';
 import { BuybackModal, CloseTradeModal, PartialExitModal } from './components/PartialAndExitModals';
 import { ChartLightbox } from './components/ChartDropzone';
 import { CsvImportModal } from './components/CsvImportModal';
+import { VaudTaxModal } from './components/VaudTaxModal';
 import { LuxuryBackdrop } from './components/LuxuryBackdrop';
 
 const APP_TABS: AppTab[] = ['active', 'calendar', 'journal', 'analytics'];
@@ -22,8 +24,10 @@ const APP_TABS: AppTab[] = ['active', 'calendar', 'journal', 'analytics'];
 export function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('active');
   const [showExamples, setShowExamples] = useState(false);
+  const [showPaperTrades, setShowPaperTrades] = useState(false);
   const [portfolio, setPortfolio] = useState<PortfolioSummary | null>(null);
   const [trades, setTrades] = useState<Trade[]>([]);
+  const [monthlyNotes, setMonthlyNotes] = useState<MonthlyNote[]>([]);
   const [ibkrConfig, setIbkrConfig] = useState<IbkrConfigStatus | null>(null);
   const [syncingIbkr, setSyncingIbkr] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -33,6 +37,9 @@ export function App() {
   const [showPortfolioModal, setShowPortfolioModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showCsvImportModal, setShowCsvImportModal] = useState(false);
+  const [showVaudTaxModal, setShowVaudTaxModal] = useState(false);
+  const [showMonthlyReview, setShowMonthlyReview] = useState(false);
+  const [reviewInitialMonthKey, setReviewInitialMonthKey] = useState<string | null>(null);
   const [showTradeModal, setShowTradeModal] = useState(false);
   const [editingTrade, setEditingTrade] = useState<Trade | null>(null);
   const [prefillEntryDate, setPrefillEntryDate] = useState<string | null>(null);
@@ -46,13 +53,15 @@ export function App() {
   const loadAll = useCallback(async () => {
     try {
       setError(null);
-      const [p, t, ibkr] = await Promise.all([
+      const [p, t, ibkr, notes] = await Promise.all([
         api.getPortfolio(),
         api.getTrades(),
         api.getIbkrConfig().catch(() => null),
+        api.getMonthlyNotes().catch(() => [] as MonthlyNote[]),
       ]);
       setPortfolio(p);
       setTrades(t);
+      setMonthlyNotes(notes);
       if (ibkr) setIbkrConfig(ibkr);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to connect to local API');
@@ -97,6 +106,7 @@ export function App() {
     showPortfolioModal ||
     showSettingsModal ||
     showCsvImportModal ||
+    showMonthlyReview ||
     showOnboarding ||
     Boolean(partialTrade || buybackTrade || closingTrade || lightboxSrc);
 
@@ -118,9 +128,25 @@ export function App() {
   });
 
   const activeTrades = useMemo(
-    () => trades.filter((t) => (t.status === 'OPEN' || t.status === 'PARTIAL') && !t.is_demo),
+    () => trades.filter((t) => (t.status === 'OPEN' || t.status === 'PARTIAL') && !t.is_demo && !t.is_paper),
     [trades]
   );
+
+  const latestCarryForwardRule = useMemo(() => {
+    const withRules = monthlyNotes
+      .filter((n) => (n.rule_to_carry_forward || '').trim().length > 0)
+      .sort((a, b) => b.month_key.localeCompare(a.month_key));
+    if (withRules.length === 0) return null;
+    return {
+      monthKey: withRules[0].month_key,
+      rule: withRules[0].rule_to_carry_forward.trim(),
+    };
+  }, [monthlyNotes]);
+
+  const openMonthlyReview = useCallback((monthKey?: string | null) => {
+    setReviewInitialMonthKey(monthKey ?? null);
+    setShowMonthlyReview(true);
+  }, []);
 
   return (
     <div className="relative z-0 min-h-screen text-[#F5F5F7]">
@@ -239,6 +265,8 @@ export function App() {
                         portfolio={portfolio}
                         showExamples={showExamples}
                         onToggleExamples={() => setShowExamples((v) => !v)}
+                        showPaperTrades={showPaperTrades}
+                        onTogglePaperTrades={() => setShowPaperTrades((v) => !v)}
                         onRefresh={loadAll}
                         onNewTrade={() => {
                           setEditingTrade(null);
@@ -259,14 +287,19 @@ export function App() {
                       <CalendarView
                         trades={trades}
                         portfolio={portfolio}
+                        monthlyNotes={monthlyNotes}
                         showExamples={showExamples}
                         onSetShowExamples={setShowExamples}
+                        showPaperTrades={showPaperTrades}
+                        onSetShowPaperTrades={setShowPaperTrades}
+                        onOpenMonthlyReview={openMonthlyReview}
                         disableHotkeys={
                           activeTab !== 'calendar' ||
                           showTradeModal ||
                           showPortfolioModal ||
                           showSettingsModal ||
                           showCsvImportModal ||
+                          showMonthlyReview ||
                           Boolean(partialTrade || buybackTrade || closingTrade || lightboxSrc)
                         }
                         onNewTradeOnDate={(iso) => {
@@ -290,6 +323,9 @@ export function App() {
                         portfolio={portfolio}
                         showExamples={showExamples}
                         onSetShowExamples={setShowExamples}
+                        showPaperTrades={showPaperTrades}
+                        onSetShowPaperTrades={setShowPaperTrades}
+                        onOpenMonthlyReview={() => openMonthlyReview(null)}
                         onRefresh={loadAll}
                         onEditTrade={(t) => {
                           setEditingTrade(t);
@@ -305,7 +341,10 @@ export function App() {
                         portfolio={portfolio}
                         showExamples={showExamples}
                         onToggleExamples={() => setShowExamples((v) => !v)}
+                        showPaperTrades={showPaperTrades}
+                        onTogglePaperTrades={() => setShowPaperTrades((v) => !v)}
                         isActiveTab={activeTab === 'analytics'}
+                        onOpenVaudTax={() => setShowVaudTaxModal(true)}
                       />
                     )}
                   </div>
@@ -332,8 +371,11 @@ export function App() {
           onClose={() => setShowSettingsModal(false)}
           onUpdated={loadAll}
           onOpenCsvImport={() => setShowCsvImportModal(true)}
+          onOpenVaudTax={() => setShowVaudTaxModal(true)}
         />
       )}
+
+      {showVaudTaxModal && <VaudTaxModal onClose={() => setShowVaudTaxModal(false)} />}
 
       {showCsvImportModal && (
         <CsvImportModal
@@ -346,12 +388,33 @@ export function App() {
         <OnboardingModal portfolio={portfolio} onCompleted={loadAll} />
       )}
 
+      {showMonthlyReview && (
+        <MonthlyReviewModal
+          trades={trades}
+          portfolio={portfolio}
+          monthlyNotes={monthlyNotes}
+          initialMonthKey={reviewInitialMonthKey}
+          onClose={() => {
+            setShowMonthlyReview(false);
+            setReviewInitialMonthKey(null);
+          }}
+          onRefresh={loadAll}
+          onPreviewChart={(src) => setLightboxSrc(src)}
+          onEditTrade={(t) => {
+            setEditingTrade(t);
+            setPrefillEntryDate(null);
+            setShowTradeModal(true);
+          }}
+        />
+      )}
+
       {showTradeModal && (
         <NewTradeModal
           portfolio={portfolio}
           activeTrades={activeTrades}
           editingTrade={editingTrade}
           initialEntryDate={prefillEntryDate}
+          carryForwardRule={latestCarryForwardRule}
           onClose={() => {
             setShowTradeModal(false);
             setEditingTrade(null);

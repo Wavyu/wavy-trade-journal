@@ -4,22 +4,18 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage, shell } from 'electron';
+import {
+  getDefaultPcBackupDir,
+  PORTABLE_MARKER_FILE,
+  readPcBackupConfig,
+  resolveRuntimePaths,
+  writePcBackupConfig,
+} from './portable.js';
 import { initUpdater } from './updater.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
-
-function resolveDataDir() {
-  const override = process.env.WTJ_DATA_DIR || process.env.APEXSWING_DATA_DIR;
-  if (override) {
-    return { dir: path.resolve(override), isOverridden: true };
-  }
-  const defaultDir = process.env.LOCALAPPDATA
-    ? path.join(process.env.LOCALAPPDATA, 'WavyTradeJournal')
-    : path.join(os.homedir(), '.wavy-trade-journal');
-  return { dir: defaultDir, isOverridden: false };
-}
 
 function migrateLegacyApexSwingData(targetDir) {
   const legacyDir = process.env.LOCALAPPDATA
@@ -85,23 +81,166 @@ function migrateLegacyApexSwingData(targetDir) {
   }
 }
 
-const { dir: DATA_DIR, isOverridden: IS_DATA_DIR_OVERRIDDEN } = resolveDataDir();
+const runtimePaths = resolveRuntimePaths({
+  execPath: process.execPath,
+  isPackaged: app.isPackaged,
+  env: process.env,
+  homedir: os.homedir(),
+});
+
+const DATA_DIR = runtimePaths.dataDir;
+const IS_DATA_DIR_OVERRIDDEN = runtimePaths.isOverridden;
+const IS_PORTABLE = runtimePaths.isPortable;
+const HOST_LOCAL_DIR = runtimePaths.hostLocalDir;
+
 process.env.APEXSWING_DATA_DIR = DATA_DIR;
+process.env.WTJ_PORTABLE_MODE = IS_PORTABLE ? '1' : '0';
 fs.mkdirSync(DATA_DIR, { recursive: true });
-if (IS_DATA_DIR_OVERRIDDEN) {
-  app.setPath('userData', path.join(DATA_DIR, '.electron-userdata'));
-} else {
+
+if (runtimePaths.userDataDir) {
+  app.setPath('userData', runtimePaths.userDataDir);
+}
+if (!IS_DATA_DIR_OVERRIDDEN && !IS_PORTABLE) {
   migrateLegacyApexSwingData(DATA_DIR);
 }
 
 let mainWindow = null;
 let serverHandle = null;
 let isQuitting = false;
+let portableBackupApi = null;
+let dbRef = null;
+let readRawIbkrConfigRef = null;
 
-const gotLock = IS_DATA_DIR_OVERRIDDEN ? true : app.requestSingleInstanceLock();
+function logDesktop(prefix, errOrMsg) {
+  try {
+    const detail = errOrMsg instanceof Error ? errOrMsg.stack || errOrMsg.message : String(errOrMsg);
+    fs.appendFileSync(
+      path.join(DATA_DIR, 'desktop.log'),
+      `[${new Date().toISOString()}] ${prefix}: ${detail}\n`
+    );
+  } catch {
+    // Ignore logging failure
+  }
+}
+
+function getDefaultBackupDirSafe() {
+  let docsDir = '';
+  try {
+    docsDir = app.getPath('documents');
+  } catch {
+    docsDir = path.join(os.homedir(), 'Documents');
+  }
+  return getDefaultPcBackupDir({ documentsDir: docsDir, homedir: os.homedir() });
+}
+
+function buildPortableStatusPayload() {
+  const defaultBackupDir = getDefaultBackupDirSafe();
+  const cfg = readPcBackupConfig(HOST_LOCAL_DIR, {
+    defaultBackupDir,
+    isPortable: IS_PORTABLE,
+  });
+  const snapshotCount = portableBackupApi ? portableBackupApi.listSnapshots(cfg.backupDir).length : 0;
+
+  return {
+    isPortable: IS_PORTABLE,
+    mode: runtimePaths.mode,
+    dataDir: DATA_DIR,
+    portableRoot: runtimePaths.portableRoot,
+    autoBackup: {
+      enabled: cfg.enabled,
+      backupDir: cfg.backupDir,
+      defaultBackupDir,
+      maxSnapshots: cfg.maxSnapshots,
+      snapshotCount,
+      lastBackupAt: cfg.lastBackupAt,
+      lastBackupStatus: cfg.lastBackupStatus,
+      lastBackupMessage: cfg.lastBackupMessage,
+      lastBackupSummary: cfg.lastBackupSummary,
+    },
+  };
+}
+
+function runConfiguredPcBackup({ force = false, checkpointDb = false } = {}) {
+  if (!portableBackupApi) return null;
+  const defaultBackupDir = getDefaultBackupDirSafe();
+  const cfg = readPcBackupConfig(HOST_LOCAL_DIR, {
+    defaultBackupDir,
+    isPortable: IS_PORTABLE,
+  });
+
+  if (!force && !cfg.enabled) {
+    return { status: 'disabled' };
+  }
+
+  const checkpointFn =
+    checkpointDb && dbRef
+      ? () => {
+          try {
+            dbRef.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+          } catch {
+            // Ignore live checkpoint error
+          }
+        }
+      : null;
+
+  try {
+    const result = portableBackupApi.runPcBackup({
+      dataDir: DATA_DIR,
+      backupDir: cfg.backupDir,
+      maxSnapshots: cfg.maxSnapshots,
+      force,
+      checkpointFn,
+    });
+
+    if (result.status === 'ok') {
+      writePcBackupConfig(
+        HOST_LOCAL_DIR,
+        {
+          lastBackupAt: result.backedUpAt || new Date().toISOString(),
+          lastBackupStatus: 'ok',
+          lastBackupMessage: result.message,
+          lastBackupSummary: {
+            trades: result.trades ?? 0,
+            uploadsCopied: result.uploadsCopied ?? 0,
+            uploadsTotal: result.uploadsTotal ?? 0,
+            snapshotFile: result.snapshotFile ?? null,
+            snapshotCount: result.snapshotCount ?? 0,
+            durationMs: result.durationMs ?? 0,
+          },
+        },
+        { defaultBackupDir, isPortable: IS_PORTABLE }
+      );
+    } else if (result.status === 'skipped') {
+      writePcBackupConfig(
+        HOST_LOCAL_DIR,
+        {
+          lastBackupStatus: 'skipped',
+          lastBackupMessage: result.message,
+        },
+        { defaultBackupDir, isPortable: IS_PORTABLE }
+      );
+    }
+    return result;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    logDesktop('PC auto-backup error', err);
+    writePcBackupConfig(
+      HOST_LOCAL_DIR,
+      {
+        lastBackupStatus: 'error',
+        lastBackupMessage: msg,
+      },
+      { defaultBackupDir, isPortable: IS_PORTABLE }
+    );
+    return { status: 'error', error: msg };
+  }
+}
+
+const skipSingleInstanceLock = IS_DATA_DIR_OVERRIDDEN && !IS_PORTABLE;
+const gotLock = skipSingleInstanceLock ? true : app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
-} else if (!IS_DATA_DIR_OVERRIDDEN) {
+} else if (!skipSingleInstanceLock) {
   app.on('second-instance', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore();
@@ -127,10 +266,47 @@ function getTitleBarOverlayOptions(theme = 'dark') {
   };
 }
 
+function setupApplicationMenu() {
+  if (process.platform !== 'darwin') {
+    Menu.setApplicationMenu(null);
+    return;
+  }
+
+  // macOS requires an Edit menu for standard Cmd+C/V/X/A/Z shortcuts and an App menu for Cmd+Q/H.
+  const template = [
+    { role: 'appMenu' },
+    { role: 'editMenu' },
+    {
+      role: 'viewMenu',
+      submenu: [
+        ...(!app.isPackaged
+          ? [{ role: 'reload' }, { role: 'forceReload' }, { role: 'toggleDevTools' }, { type: 'separator' }]
+          : []),
+        { role: 'resetZoom' },
+        { role: 'zoomIn' },
+        { role: 'zoomOut' },
+        { type: 'separator' },
+        { role: 'togglefullscreen' },
+      ],
+    },
+    { role: 'windowMenu' },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
 function createWindow(appUrl, { isDevInstance = false } = {}) {
+  const isMac = process.platform === 'darwin';
   const devIconPath = path.join(ROOT_DIR, 'build', 'dev-icon.ico');
+  const usbIconAsarPath = path.join(ROOT_DIR, 'build', 'usb-icon.ico');
+  const usbIconExePath = path.join(path.dirname(process.execPath), 'usb-icon.ico');
   const prodIconPath = path.join(ROOT_DIR, 'build', 'icon.ico');
-  const iconPath = isDevInstance && fs.existsSync(devIconPath) ? devIconPath : prodIconPath;
+  const iconPath = isDevInstance && fs.existsSync(devIconPath)
+    ? devIconPath
+    : IS_PORTABLE && fs.existsSync(usbIconExePath)
+    ? usbIconExePath
+    : IS_PORTABLE && fs.existsSync(usbIconAsarPath)
+    ? usbIconAsarPath
+    : prodIconPath;
   const baseTitle = isDevInstance
     ? '[DEV] Wavy Trade Journal (WTJ)'
     : 'Wavy Trade Journal (WTJ)';
@@ -144,11 +320,11 @@ function createWindow(appUrl, { isDevInstance = false } = {}) {
     backgroundColor: '#0A0A0C',
     show: false,
     autoHideMenuBar: true,
-    titleBarStyle: 'hidden',
-    ...(process.platform !== 'darwin'
-      ? { titleBarOverlay: getTitleBarOverlayOptions('dark') }
-      : {}),
-    ...(fs.existsSync(iconPath) ? { icon: iconPath } : {}),
+    titleBarStyle: isMac ? 'hiddenInset' : 'hidden',
+    ...(isMac
+      ? { trafficLightPosition: { x: 16, y: 20 } }
+      : { titleBarOverlay: getTitleBarOverlayOptions('dark') }),
+    ...(!isMac && fs.existsSync(iconPath) ? { icon: iconPath } : {}),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -225,13 +401,18 @@ function createWindow(appUrl, { isDevInstance = false } = {}) {
 }
 
 async function boot() {
-  Menu.setApplicationMenu(null);
+  setupApplicationMenu();
 
   const { setTokenCryptoProvider } = await import('../server/services/tokenCrypto.js');
   if (await safeStorage.isAsyncEncryptionAvailable()) {
     setTokenCryptoProvider({
       isAvailable: () => safeStorage.isAsyncEncryptionAvailable(),
-      backendName: process.platform === 'win32' ? 'Windows DPAPI' : 'OS Keyring',
+      backendName:
+        process.platform === 'win32'
+          ? 'Windows DPAPI'
+          : process.platform === 'darwin'
+            ? 'macOS Keychain'
+            : 'OS Keyring',
       encrypt: async (plaintext) =>
         (await safeStorage.encryptStringAsync(String(plaintext))).toString('base64'),
       decrypt: async (ciphertext) =>
@@ -240,6 +421,12 @@ async function boot() {
   }
 
   const { startServer } = await import('../server/index.js');
+  const { db } = await import('../server/db.js');
+  const { readRawIbkrConfig } = await import('../server/routes/ibkr.js');
+  portableBackupApi = await import('../server/services/portableBackup.js');
+  dbRef = db;
+  readRawIbkrConfigRef = readRawIbkrConfig;
+
   const listenPort =
     IS_DATA_DIR_OVERRIDDEN && Number(process.env.WTJ_PORT) > 0
       ? Number(process.env.WTJ_PORT)
@@ -252,7 +439,8 @@ async function boot() {
 
   ipcMain.handle('app:get-version', () => app.getVersion());
   ipcMain.handle('app:get-window-meta', () => ({
-    isDevInstance: !app.isPackaged && (Boolean(process.env.WTJ_DEV_URL) || IS_DATA_DIR_OVERRIDDEN),
+    isDevInstance: !app.isPackaged && (Boolean(process.env.WTJ_DEV_URL) || (IS_DATA_DIR_OVERRIDDEN && !IS_PORTABLE)),
+    isPortable: IS_PORTABLE,
     platform: process.platform,
   }));
   ipcMain.on('window:set-titlebar-theme', (event, theme) => {
@@ -266,27 +454,132 @@ async function boot() {
     }
   });
 
+  // Portable USB & automatic PC backup IPC handlers
+  ipcMain.handle('portable:get-status', () => buildPortableStatusPayload());
+
+  ipcMain.handle('portable:update-backup-config', (_event, updates) => {
+    const defaultBackupDir = getDefaultBackupDirSafe();
+    writePcBackupConfig(HOST_LOCAL_DIR, updates || {}, {
+      defaultBackupDir,
+      isPortable: IS_PORTABLE,
+    });
+    return buildPortableStatusPayload();
+  });
+
+  ipcMain.handle('portable:choose-backup-folder', async () => {
+    const defaultBackupDir = getDefaultBackupDirSafe();
+    const cfg = readPcBackupConfig(HOST_LOCAL_DIR, {
+      defaultBackupDir,
+      isPortable: IS_PORTABLE,
+    });
+    const res = await dialog.showOpenDialog(mainWindow || undefined, {
+      title: 'Choose PC Backup Folder',
+      defaultPath: fs.existsSync(cfg.backupDir) ? cfg.backupDir : app.getPath('documents'),
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || !res.filePaths?.[0]) {
+      return { canceled: true, path: null };
+    }
+    return { canceled: false, path: res.filePaths[0] };
+  });
+
+  ipcMain.handle('portable:open-backup-folder', async () => {
+    const defaultBackupDir = getDefaultBackupDirSafe();
+    const cfg = readPcBackupConfig(HOST_LOCAL_DIR, {
+      defaultBackupDir,
+      isPortable: IS_PORTABLE,
+    });
+    fs.mkdirSync(cfg.backupDir, { recursive: true });
+    const errStr = await shell.openPath(cfg.backupDir);
+    return { ok: !errStr, path: cfg.backupDir, error: errStr || null };
+  });
+
+  ipcMain.handle('portable:run-backup-now', () => {
+    const result = runConfiguredPcBackup({ force: true, checkpointDb: true });
+    return {
+      result,
+      status: buildPortableStatusPayload(),
+    };
+  });
+
+  ipcMain.handle('portable:choose-usb-folder', async () => {
+    const res = await dialog.showOpenDialog(mainWindow || undefined, {
+      title: 'Select Portable USB Folder (e.g. E:\\WavyTradeJournal)',
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || !res.filePaths?.[0]) {
+      return { canceled: true, path: null, hasAppFolder: false, hasExistingData: false };
+    }
+    const chosen = res.filePaths[0];
+    const pickedDataDirectly =
+      path.basename(chosen).toLowerCase() === 'data' &&
+      (fs.existsSync(path.join(chosen, PORTABLE_MARKER_FILE)) ||
+        fs.existsSync(path.join(path.dirname(chosen), 'app', 'Wavy Trade Journal.exe')));
+    const rootDir = pickedDataDirectly ? path.dirname(chosen) : chosen;
+    const dataDir = pickedDataDirectly ? chosen : path.join(chosen, 'data');
+    return {
+      canceled: false,
+      path: rootDir,
+      hasAppFolder: fs.existsSync(path.join(rootDir, 'app', 'Wavy Trade Journal.exe')),
+      hasExistingData: fs.existsSync(path.join(dataDir, 'journal.db')),
+    };
+  });
+
+  ipcMain.handle('portable:export-to-usb', async (_event, payload) => {
+    const targetDir = String(payload?.targetDir || '').trim();
+    const passphrase = String(payload?.passphrase || '');
+    if (!targetDir) {
+      throw new Error('Please choose a destination folder on your USB stick.');
+    }
+
+    const ibkrConfig = readRawIbkrConfigRef ? await readRawIbkrConfigRef() : null;
+    if (ibkrConfig?.tokenDecryptFailed) {
+      throw new Error(
+        'Your saved IBKR token could not be decrypted on this PC. Re-save it in Settings → IBKR Sync before exporting.'
+      );
+    }
+
+    return portableBackupApi.exportJournalToPortableDir({
+      sourceDataDir: DATA_DIR,
+      targetRootDir: targetDir,
+      passphrase,
+      ibkrConfig,
+      checkpointFn: () => {
+        if (dbRef) {
+          dbRef.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        }
+      },
+    });
+  });
+
   const devUrl = !app.isPackaged && process.env.WTJ_DEV_URL ? process.env.WTJ_DEV_URL : '';
   const windowUrl = devUrl || serverHandle.url;
-  const isDevInstance = !app.isPackaged && (Boolean(devUrl) || IS_DATA_DIR_OVERRIDDEN);
+  const isDevInstance = !app.isPackaged && (Boolean(devUrl) || (IS_DATA_DIR_OVERRIDDEN && !IS_PORTABLE));
+
+  if (process.platform === 'darwin' && !app.isPackaged && app.dock) {
+    const macDevIcon = path.join(ROOT_DIR, 'build', isDevInstance ? 'dev-icon.png' : 'icon.png');
+    if (fs.existsSync(macDevIcon)) {
+      try {
+        app.dock.setIcon(macDevIcon);
+      } catch {
+        // Ignore dock icon failure in dev
+      }
+    }
+  }
 
   mainWindow = createWindow(windowUrl, { isDevInstance });
   initUpdater({
     getMainWindow: () => mainWindow,
     rootDir: ROOT_DIR,
     dataDir: DATA_DIR,
+    isPortable: IS_PORTABLE,
   });
 }
 
 if (gotLock) {
   app.whenReady().then(() => {
     boot().catch((err) => {
-      const msg = err?.stack || String(err);
-      try {
-        fs.appendFileSync(path.join(DATA_DIR, 'desktop.log'), `[${new Date().toISOString()}] BOOT ERROR:\n${msg}\n`);
-      } catch {
-        // Ignore logging failure
-      }
+      logDesktop('BOOT ERROR', err);
       dialog.showErrorBox('Wavy Trade Journal Startup Error', err?.message || String(err));
       app.quit();
     });
@@ -296,7 +589,7 @@ if (gotLock) {
     if (BrowserWindow.getAllWindows().length === 0 && serverHandle) {
       const devUrl = !app.isPackaged && process.env.WTJ_DEV_URL ? process.env.WTJ_DEV_URL : '';
       const windowUrl = devUrl || serverHandle.url;
-      const isDevInstance = !app.isPackaged && (Boolean(devUrl) || IS_DATA_DIR_OVERRIDDEN);
+      const isDevInstance = !app.isPackaged && (Boolean(devUrl) || (IS_DATA_DIR_OVERRIDDEN && !IS_PORTABLE));
       mainWindow = createWindow(windowUrl, { isDevInstance });
     }
   });
@@ -305,11 +598,16 @@ if (gotLock) {
     if (serverHandle && !isQuitting) {
       event.preventDefault();
       isQuitting = true;
-      serverHandle
+      const handle = serverHandle;
+      serverHandle = null;
+      handle
         .close()
         .catch(() => {})
+        .then(() => {
+          // SQLite is now checkpointed & closed — run automatic PC backup safely
+          runConfiguredPcBackup({ force: false, checkpointDb: false });
+        })
         .finally(() => {
-          serverHandle = null;
           app.quit();
         });
     }

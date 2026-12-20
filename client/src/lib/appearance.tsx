@@ -40,11 +40,11 @@ function applyThemeAttr(resolved: ResolvedTheme): void {
   if (typeof document === 'undefined') return;
   document.documentElement.dataset.theme = resolved;
   document.documentElement.style.colorScheme = resolved;
-  const hasTitleBarOverlay =
-    typeof window !== 'undefined' &&
-    Boolean(window.apexDesktop?.isDesktop) &&
-    window.apexDesktop?.platform !== 'darwin';
+  const isDesktop = typeof window !== 'undefined' && Boolean(window.apexDesktop?.isDesktop);
+  const isMacDesktop = isDesktop && window.apexDesktop?.platform === 'darwin';
+  const hasTitleBarOverlay = isDesktop && !isMacDesktop;
   document.documentElement.dataset.titlebarOverlay = hasTitleBarOverlay ? 'true' : 'false';
+  document.documentElement.dataset.macTitlebar = isMacDesktop ? 'true' : 'false';
   if (hasTitleBarOverlay) {
     window.apexDesktop?.setTitleBarTheme?.(resolved);
   }

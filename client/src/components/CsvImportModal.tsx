@@ -26,6 +26,7 @@ interface CsvImportModalProps {
 const BROKER_OPTIONS: Array<{ id: CsvBrokerHint; label: string }> = [
   { id: 'auto', label: 'Auto-Detect' },
   { id: 'ibkr', label: 'IBKR' },
+  { id: 'swissquote', label: 'Swissquote' },
   { id: 'traderepublic', label: 'Trade Republic' },
   { id: 'generic', label: 'Any Broker / Custom' },
   { id: 'wtj', label: 'WTJ CSV' },
@@ -213,7 +214,7 @@ export function CsvImportModal({ onClose, onImported }: CsvImportModalProps) {
                 Import Broker Trade History (CSV)
               </h2>
               <p className="text-[11px] text-[#8E8E93]">
-                Supports Interactive Brokers (Activity Statement &amp; Flex CSV), Trade Republic, WTJ CSV, and any custom broker CSV.
+                Supports Interactive Brokers (Activity Statement &amp; Flex CSV), Swissquote (EN / FR / DE), Trade Republic, WTJ CSV, and any custom broker CSV.
               </p>
             </div>
           </div>
@@ -294,7 +295,8 @@ export function CsvImportModal({ onClose, onImported }: CsvImportModalProps) {
               </div>
               <p className="max-w-xl text-[11px] text-[#8E8E93]">
                 <strong>IBKR:</strong> Reports → Statements → Activity (CSV) or Flex Queries (CSV).{' '}
-                <strong>Trade Republic:</strong> Statement / <span className="font-mono">pytr</span> CSV export (ISINs auto-resolve to tickers).{' '}
+                <strong>Swissquote:</strong> Transactions → Export CSV (EN / FR / DE).{' '}
+                <strong>Trade Republic:</strong> Statement / <span className="font-mono">pytr</span> CSV export.{' '}
                 <strong>Other brokers:</strong> Auto-mapped or adjustable below.
               </p>
             </div>

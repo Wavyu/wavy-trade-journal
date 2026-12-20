@@ -3,6 +3,21 @@ export type Timeframe = '1H' | '4H' | '1D' | '4H+1D';
 export type EntryLineType = 'HTF_MIN' | 'HTF_LTF_CONFLUENCE' | 'SAFE_LINE' | 'LTF_ONLY';
 export type MarketStructure = 'BULLISH_ACCUM' | 'BEARISH_ACCUM' | 'NEUTRAL';
 export type AnalystRating = 'Strong Buy' | 'Buy' | 'Neutral' | 'Sell';
+export type SkipVerdict = 'GOOD_PASS' | 'MISSED_OPPORTUNITY';
+export type ProcessOutcomeCategory =
+  | 'DISCIPLINED_WIN'
+  | 'DISCIPLINED_LOSS'
+  | 'LUCKY_WIN'
+  | 'UNFORCED_ERROR'
+  | 'UNREVIEWED';
+
+export const SKIP_REASON_PRESETS = [
+  'Guardrail failed',
+  'Slots / cash full',
+  'Correlated position',
+  'Missed entry',
+  'Testing setup',
+] as const;
 export type ExitReason =
   | '10 EMA Rule'
   | '21 EMA Rule'
@@ -194,6 +209,12 @@ export interface Trade {
   entry_chart_path: string | null;
   exit_chart_path: string | null;
   is_demo: boolean;
+  is_paper: boolean;
+  plan_followed: boolean | null;
+  skip_reason: string;
+  review_due_date: string | null;
+  skip_verdict: SkipVerdict | null;
+  skip_review_notes: string;
   ibkr_source?: boolean;
   ibkr_trade_ids?: string;
   created_at: string;
@@ -220,10 +241,14 @@ export interface IbkrConfigStatus {
   lastSyncSummary: IbkrSyncSummaryShort | null;
   dataDir: string;
   isExternalDataDir: boolean;
+  isPortableMode?: boolean;
   tokenEncrypted?: boolean;
   encryptionAvailable?: boolean;
   encryptionBackend?: string;
   tokenDecryptFailed?: boolean;
+  portableVault?: boolean;
+  portableLocked?: boolean;
+  deviceAutoUnlockCached?: boolean;
 }
 
 export interface IbkrSyncResult {
@@ -360,6 +385,8 @@ export const EXIT_REASONS: ExitReason[] = [
 export interface MonthlyNote {
   month_key: string;
   content: string;
+  rule_to_carry_forward: string;
+  review_completed_at: string | null;
   updated_at: string;
 }
 
@@ -381,7 +408,7 @@ export interface BenchmarkHistoryResponse {
   warning?: string | null;
 }
 
-export type CsvBrokerHint = 'auto' | 'ibkr' | 'traderepublic' | 'wtj' | 'generic';
+export type CsvBrokerHint = 'auto' | 'ibkr' | 'swissquote' | 'traderepublic' | 'wtj' | 'generic';
 
 export interface CsvImportCandidateTrade {
   tempId: string;

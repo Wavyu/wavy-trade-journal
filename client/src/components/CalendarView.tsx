@@ -5,7 +5,9 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ClipboardCheck,
   Clock,
+  Compass,
   Edit3,
   Flame,
   Image as ImageIcon,
@@ -35,13 +37,17 @@ import {
   type WeekBarSegment,
 } from '../lib/calendar';
 import { calcDaysHeld, calcLiveR, calcUnrealizedPnl, formatDateEu, formatMoney, formatPct, formatPrice, toBaseAmount } from '../lib/strategy';
-import { ENTRY_LINE_LABELS, type PortfolioSummary, type Trade } from '../types/trading';
+import { ENTRY_LINE_LABELS, type MonthlyNote, type PortfolioSummary, type Trade } from '../types/trading';
 
 interface CalendarViewProps {
   trades: Trade[];
   portfolio: PortfolioSummary | null;
+  monthlyNotes?: MonthlyNote[];
   showExamples?: boolean;
   onSetShowExamples?: (next: boolean) => void;
+  showPaperTrades?: boolean;
+  onSetShowPaperTrades?: (next: boolean) => void;
+  onOpenMonthlyReview?: (monthKey: string) => void;
   disableHotkeys?: boolean;
   onNewTradeOnDate: (isoDate: string) => void;
   onEditTrade: (trade: Trade) => void;
@@ -132,8 +138,12 @@ const WEEKDAY_HEADERS_5D = WEEKDAY_HEADERS_7D.slice(0, 5);
 export function CalendarView({
   trades,
   portfolio,
+  monthlyNotes = [],
   showExamples: controlledShowExamples,
   onSetShowExamples,
+  showPaperTrades: controlledShowPaperTrades,
+  onSetShowPaperTrades,
+  onOpenMonthlyReview,
   disableHotkeys = false,
   onNewTradeOnDate,
   onEditTrade,
@@ -159,6 +169,9 @@ export function CalendarView({
   const [localShowExamples, setLocalShowExamples] = useState(false);
   const showExamples = controlledShowExamples ?? localShowExamples;
   const setShowExamples = onSetShowExamples ?? setLocalShowExamples;
+  const [localShowPaperTrades, setLocalShowPaperTrades] = useState(false);
+  const showPaperTrades = controlledShowPaperTrades ?? localShowPaperTrades;
+  const setShowPaperTrades = onSetShowPaperTrades ?? setLocalShowPaperTrades;
   const [hoveredTradeId, setHoveredTradeId] = useState<number | null>(null);
   const [selectedTradeId, setSelectedTradeId] = useState<number | null>(null);
   const [expandedWeeks, setExpandedWeeks] = useState<Record<string, boolean>>({});
@@ -207,24 +220,36 @@ export function CalendarView({
   });
 
   const demoCount = useMemo(() => trades.filter((t) => t.is_demo).length, [trades]);
+  const paperCount = useMemo(() => trades.filter((t) => t.is_paper && !t.is_demo).length, [trades]);
   const swingTargetUsd = portfolio?.metrics.swingTargetUsd ?? 27500;
   const swingTargetPct = portfolio?.metrics.swingTargetPct ?? 55;
+
+  const rulesByMonth = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const n of monthlyNotes) {
+      if (n.rule_to_carry_forward && n.rule_to_carry_forward.trim()) {
+        map[n.month_key] = n.rule_to_carry_forward.trim();
+      }
+    }
+    return map;
+  }, [monthlyNotes]);
 
   const filteredTrades = useMemo(() => {
     return trades.filter((t) => {
       if (!showExamples && t.is_demo) return false;
+      if (!showPaperTrades && t.is_paper) return false;
       if (statusFilter === 'ACTIVE' && t.status === 'CLOSED') return false;
       if (statusFilter === 'CLOSED' && t.status !== 'CLOSED') return false;
       return true;
     });
-  }, [trades, showExamples, statusFilter]);
+  }, [trades, showExamples, showPaperTrades, statusFilter]);
 
   const sectorColorMap = useMemo(() => buildSectorColorMap(filteredTrades), [filteredTrades]);
 
   // Memoized per-filter month cache so preloaded & visited months reuse identical objects in O(1)
   const monthPanelCache = useMemo(
     () => new Map<string, { monthData: CalendarMonthData; recentMonths: RecentMonthPnl[] }>(),
-    [filteredTrades, includeWeekends, todayIso, swingTargetUsd, showExamples]
+    [filteredTrades, includeWeekends, todayIso, swingTargetUsd, showExamples, showPaperTrades]
   );
 
   const getOrBuildMonthPanel = useCallback(
@@ -238,15 +263,17 @@ export function CalendarView({
           todayIso,
           swingTargetUsd,
           includeDemo: showExamples,
+          includePaper: showPaperTrades,
         }),
         recentMonths: buildRecentMonthsPnl(year, monthIndex0, filteredTrades, 6, {
           includeDemo: showExamples,
+          includePaper: showPaperTrades,
         }),
       };
       monthPanelCache.set(cacheKey, built);
       return built;
     },
-    [monthPanelCache, filteredTrades, includeWeekends, todayIso, swingTargetUsd, showExamples]
+    [monthPanelCache, filteredTrades, includeWeekends, todayIso, swingTargetUsd, showExamples, showPaperTrades]
   );
 
   const panels = useMemo(
@@ -290,8 +317,12 @@ export function CalendarView({
   );
 
   const monthActivity = useMemo(
-    () => buildMonthActivityMap(filteredTrades, todayIso, { includeDemo: showExamples }),
-    [filteredTrades, todayIso, showExamples]
+    () =>
+      buildMonthActivityMap(filteredTrades, todayIso, {
+        includeDemo: showExamples,
+        includePaper: showPaperTrades,
+      }),
+    [filteredTrades, todayIso, showExamples, showPaperTrades]
   );
 
   const parsedMonthMatch = useMemo(
@@ -1096,6 +1127,18 @@ export function CalendarView({
             <option value="CLOSED">Closed Only</option>
           </select>
 
+          {paperCount > 0 && (
+            <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-[#A78BFA]/25 bg-[#A78BFA]/[0.07] px-2.5 py-1.5 text-xs text-[#E9D5FF] hover:border-[#A78BFA]/45">
+              <input
+                type="checkbox"
+                checked={showPaperTrades}
+                onChange={(e) => setShowPaperTrades(e.target.checked)}
+                className="accent-[#A78BFA]"
+              />
+              <span>Show Paper ({paperCount})</span>
+            </label>
+          )}
+
           {demoCount > 0 && (
             <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 py-1.5 text-xs text-[#D4D4D8] hover:border-white/20">
               <input
@@ -1204,6 +1247,9 @@ export function CalendarView({
               slideDirection={isCurr ? slideDirection : null}
               includeWeekends={includeWeekends}
               showExamples={showExamples}
+              showPaperTrades={showPaperTrades}
+              monthRule={rulesByMonth[p.monthData.monthKey] || ''}
+              onOpenMonthlyReview={onOpenMonthlyReview}
               dayHeaders={dayHeaders}
               colCount={colCount}
               colorMode={colorMode}
@@ -1262,6 +1308,9 @@ interface CalendarMonthPanelProps {
   slideDirection: 'next' | 'prev' | null;
   includeWeekends: boolean;
   showExamples: boolean;
+  showPaperTrades: boolean;
+  monthRule: string;
+  onOpenMonthlyReview?: (monthKey: string) => void;
   dayHeaders: Array<{ label: string; weekend: boolean }>;
   colCount: number;
   colorMode: CalendarColorMode;
@@ -1295,6 +1344,9 @@ const CalendarMonthPanel = memo(function CalendarMonthPanel({
   slideDirection,
   includeWeekends,
   showExamples,
+  showPaperTrades,
+  monthRule,
+  onOpenMonthlyReview,
   dayHeaders,
   colCount,
   colorMode,
@@ -1751,11 +1803,40 @@ const CalendarMonthPanel = memo(function CalendarMonthPanel({
               {monthData.summary.activeTradesInMonth.length === 0 &&
                 monthData.summary.closedTrades.length === 0 && (
                   <div className="rounded-lg border border-white/[0.05] bg-white/[0.015] px-3 py-2.5 text-center text-[11px] text-[#636366]">
-                    {showExamples
+                    {showExamples || showPaperTrades
                       ? `No trades in ${monthData.monthLabel.split(' ')[0]}`
                       : `No real trades in ${monthData.monthLabel.split(' ')[0]}`}
                   </div>
                 )}
+
+              {/* Monthly Review Rule & Shortcut */}
+              {(monthRule || onOpenMonthlyReview) && (
+                <div className="rounded-lg border border-[#C8A86B]/25 bg-[#C8A86B]/[0.05] p-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-[#E5B84B]">
+                      <Compass className="h-3 w-3" />
+                      Carry-Forward Rule
+                    </span>
+                    {onOpenMonthlyReview && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenMonthlyReview(monthData.monthKey)}
+                        className="inline-flex items-center gap-1 rounded border border-white/12 bg-white/[0.05] px-2 py-0.5 text-[10px] font-medium text-[#F5F5F7] transition-colors hover:bg-white/[0.12]"
+                      >
+                        <ClipboardCheck className="h-2.5 w-2.5" />
+                        Review
+                      </button>
+                    )}
+                  </div>
+                  {monthRule ? (
+                    <p className="mt-1 text-[11px] leading-snug text-[#F5F5F7]">“{monthRule}”</p>
+                  ) : (
+                    <p className="mt-1 text-[10px] text-[#8E8E93]">
+                      No rule saved for {monthData.monthLabel.split(' ')[0]} yet.
+                    </p>
+                  )}
+                </div>
+              )}
 
               {/* Monthly Reflection Note */}
               <div>

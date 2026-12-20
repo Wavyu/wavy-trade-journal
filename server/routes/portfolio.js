@@ -72,7 +72,7 @@ export function buildPortfolioSummary() {
     };
   });
   const activeTrades = db
-    .prepare("SELECT * FROM trades WHERE status IN ('OPEN', 'PARTIAL') AND COALESCE(is_demo, 0) = 0 ORDER BY entry_date DESC")
+    .prepare("SELECT * FROM trades WHERE status IN ('OPEN', 'PARTIAL') AND COALESCE(is_demo, 0) = 0 AND COALESCE(is_paper, 0) = 0 ORDER BY entry_date DESC")
     .all()
     .map(mapTradeRow);
 

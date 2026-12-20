@@ -1,4 +1,4 @@
-import type { EtfHolding, PortfolioSummary, Trade, TradeFormData } from '../types/trading';
+import type { EtfHolding, PortfolioSummary, ProcessOutcomeCategory, Trade, TradeFormData } from '../types/trading';
 import {
   DEFAULT_BASE_MAX_POS_PCT,
   DEFAULT_SWING_POOL_RISK_PCT,
@@ -377,20 +377,21 @@ export function evaluatePreTradeGuardrails(
   const betaMaxUsd = sizeEvaluation.maxAllowedUsd;
   const betaMaxNativeUsd = Number((betaMaxUsd / fxRateToBase).toFixed(0));
 
-  const otherRealActive = activeTrades.filter((t) => !t.is_demo && t.id !== editingTradeId);
+  const isSimulated = Boolean(form.is_demo || form.is_paper);
+  const otherRealActive = activeTrades.filter((t) => !t.is_demo && !t.is_paper && t.id !== editingTradeId);
   const activeRealCount = otherRealActive.length;
   const otherDeployedUsd = otherRealActive.reduce(
     (sum, t) =>
       sum + Number(t.remaining_shares) * Number(t.entry_price) * (Number(t.fx_rate_to_base) > 0 ? Number(t.fx_rate_to_base) : 1),
     0
   );
-  const availablePoolForSlots = form.is_demo
+  const availablePoolForSlots = isSimulated
     ? swingTargetUsd
     : Math.max(0, swingTargetUsd - otherDeployedUsd);
-  const remainingSlots = form.is_demo
+  const remainingSlots = isSimulated
     ? targetSimultaneousStocks
     : Math.max(0, targetSimultaneousStocks - activeRealCount);
-  const slotsExceeded = !form.is_demo && activeRealCount >= targetSimultaneousStocks;
+  const slotsExceeded = !isSimulated && activeRealCount >= targetSimultaneousStocks;
   const slotDivisor = Math.max(1, remainingSlots);
   const slotTargetUsd = Number((availablePoolForSlots / slotDivisor).toFixed(0));
   const slotTargetPct =
@@ -419,6 +420,13 @@ export function evaluatePreTradeGuardrails(
       severity: 'info',
       label: 'Demonstrative Example Trade',
       detail: 'Excluded from portfolio capital, buying power, risk alerts, and analytics.',
+    });
+  } else if (form.is_paper) {
+    items.push({
+      id: 'paper_mode',
+      severity: 'info',
+      label: 'Paper Trade Mode',
+      detail: 'Excluded from real portfolio capital, buying power, open risk, and IBKR sync. Technical guardrails stay active so you can test your filters.',
     });
   }
 
@@ -680,7 +688,7 @@ export function evaluatePreTradeGuardrails(
   }
 
   const effectiveAvailableCash = editingTradeId ? availablePoolForSlots : swingAvailableUsd;
-  if (!form.is_demo && positionSizeBaseUsd > effectiveAvailableCash + 0.01) {
+  if (!isSimulated && positionSizeBaseUsd > effectiveAvailableCash + 0.01) {
     items.push({
       id: 'buying_power',
       severity: 'error',
@@ -690,7 +698,7 @@ export function evaluatePreTradeGuardrails(
   }
 
   // Combined portfolio open stop risk & weighted swing beta projection
-  const projectedTrades = form.is_demo
+  const projectedTrades = isSimulated
     ? otherRealActive
     : [
         ...otherRealActive,
@@ -699,6 +707,7 @@ export function evaluatePreTradeGuardrails(
               {
                 status: 'OPEN' as const,
                 is_demo: false,
+                is_paper: false,
                 remaining_shares: form.position_size_usd / form.entry_price,
                 entry_price: form.entry_price,
                 stop_loss_price: form.stop_loss_price,
@@ -717,7 +726,7 @@ export function evaluatePreTradeGuardrails(
     maxOpenRiskPct: portfolio?.config.max_open_risk_pct ?? DEFAULT_MAX_OPEN_RISK_PCT,
   });
 
-  if (!form.is_demo && projectedRisk.openRiskExceeded) {
+  if (!isSimulated && projectedRisk.openRiskExceeded) {
     items.push({
       id: 'portfolio_open_risk',
       severity: 'warning',
@@ -736,7 +745,7 @@ export function evaluatePreTradeGuardrails(
   // 12. Correlation Check (case-insensitive, ignoring generic placeholders)
   const PLACEHOLDER_SECTORS = new Set(['general', 'uncategorized', 'unassigned']);
   const formSectorLower = form.sector.trim().toLowerCase();
-  const others = activeTrades.filter((t) => t.id !== editingTradeId && !t.is_demo);
+  const others = activeTrades.filter((t) => t.id !== editingTradeId && !t.is_demo && !t.is_paper);
   const sectorMatches = others.filter(
     (t) =>
       formSectorLower &&
@@ -861,9 +870,10 @@ const ALLOCATION_PLACEHOLDER_SECTORS = new Set(['general', 'uncategorized', 'una
  */
 export function buildActiveSwingStockSlices(
   trades: Trade[],
-  options: { includeDemo?: boolean } = {}
+  options: { includeDemo?: boolean; includePaper?: boolean } = {}
 ): KellyAllocationSlice[] {
   const includeDemo = Boolean(options.includeDemo);
+  const includePaper = Boolean(options.includePaper);
   const grouped = new Map<
     string,
     {
@@ -876,7 +886,13 @@ export function buildActiveSwingStockSlices(
   >();
 
   for (const t of trades) {
-    if ((t.status !== 'OPEN' && t.status !== 'PARTIAL') || (!includeDemo && t.is_demo)) continue;
+    if (
+      (t.status !== 'OPEN' && t.status !== 'PARTIAL') ||
+      (!includeDemo && t.is_demo) ||
+      (!includePaper && t.is_paper)
+    ) {
+      continue;
+    }
     const fx = Number(t.fx_rate_to_base) > 0 ? Number(t.fx_rate_to_base) : 1;
     const deployedBase = Math.max(0, Number(t.remaining_shares) * Number(t.entry_price) * fx);
     if (!(deployedBase > 0)) continue;
@@ -1079,4 +1095,91 @@ export function calcSwingArcEndAngle(
   const fraction = Math.min(1, Math.max(0, swingValue / totalValue));
   const realTotalAngle = Math.max(0, 360 - Math.max(0, nonZeroBaseSlices) * paddingAngle);
   return Number((startAngle - fraction * realTotalAngle).toFixed(4));
+}
+
+export function addTradingDays(isoDate: string, tradingDays = 10): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(isoDate || '').trim());
+  if (!match) return '';
+  const dt = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])));
+  if (Number.isNaN(dt.getTime())) return '';
+  let remaining = Math.max(0, Math.round(tradingDays));
+  while (remaining > 0) {
+    dt.setUTCDate(dt.getUTCDate() + 1);
+    const day = dt.getUTCDay();
+    if (day !== 0 && day !== 6) remaining -= 1;
+  }
+  return dt.toISOString().slice(0, 10);
+}
+
+export function classifyProcessOutcome(trade: Pick<Trade, 'plan_followed' | 'realized_pnl_usd'>): ProcessOutcomeCategory {
+  if (trade.plan_followed === null || trade.plan_followed === undefined) return 'UNREVIEWED';
+  const isWin = Number(trade.realized_pnl_usd) >= 0;
+  if (trade.plan_followed) {
+    return isWin ? 'DISCIPLINED_WIN' : 'DISCIPLINED_LOSS';
+  }
+  return isWin ? 'LUCKY_WIN' : 'UNFORCED_ERROR';
+}
+
+export interface ProcessOutcomeSummary {
+  total: number;
+  reviewed: number;
+  unreviewed: number;
+  followedCount: number;
+  brokeCount: number;
+  processScorePct: number | null;
+  disciplinedWins: number;
+  disciplinedLosses: number;
+  luckyWins: number;
+  unforcedErrors: number;
+  avgRFollowed: number | null;
+  avgRBroke: number | null;
+}
+
+export function summarizeProcessOutcomes(trades: Trade[]): ProcessOutcomeSummary {
+  let disciplinedWins = 0;
+  let disciplinedLosses = 0;
+  let luckyWins = 0;
+  let unforcedErrors = 0;
+  let unreviewed = 0;
+  let followedRSum = 0;
+  let brokeRSum = 0;
+
+  for (const t of trades) {
+    const cat = classifyProcessOutcome(t);
+    const r = Number(t.r_multiple) || 0;
+    if (cat === 'DISCIPLINED_WIN') {
+      disciplinedWins += 1;
+      followedRSum += r;
+    } else if (cat === 'DISCIPLINED_LOSS') {
+      disciplinedLosses += 1;
+      followedRSum += r;
+    } else if (cat === 'LUCKY_WIN') {
+      luckyWins += 1;
+      brokeRSum += r;
+    } else if (cat === 'UNFORCED_ERROR') {
+      unforcedErrors += 1;
+      brokeRSum += r;
+    } else {
+      unreviewed += 1;
+    }
+  }
+
+  const followedCount = disciplinedWins + disciplinedLosses;
+  const brokeCount = luckyWins + unforcedErrors;
+  const reviewed = followedCount + brokeCount;
+
+  return {
+    total: trades.length,
+    reviewed,
+    unreviewed,
+    followedCount,
+    brokeCount,
+    processScorePct: reviewed > 0 ? Math.round((followedCount / reviewed) * 100) : null,
+    disciplinedWins,
+    disciplinedLosses,
+    luckyWins,
+    unforcedErrors,
+    avgRFollowed: followedCount > 0 ? Number((followedRSum / followedCount).toFixed(2)) : null,
+    avgRBroke: brokeCount > 0 ? Number((brokeRSum / brokeCount).toFixed(2)) : null,
+  };
 }
