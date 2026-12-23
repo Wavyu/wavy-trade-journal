@@ -3,6 +3,8 @@ import { db } from '../db.js';
 import {
   getBenchmarkHistory,
   getFxRate,
+  getGammaExposure,
+  getSectorRotation,
   getTickerSnapshot,
   normalizeCurrency,
   searchTickers,
@@ -93,6 +95,37 @@ router.get('/lookup', async (req, res) => {
       ? 400
       : 502;
     res.status(status).json({ error: msg });
+  }
+});
+
+router.get('/gex', async (req, res) => {
+  const ticker = String(req.query.ticker || '').trim();
+  if (!ticker) {
+    return res.status(400).json({ error: 'Query parameter "ticker" is required' });
+  }
+
+  const rawExp = req.query.expiration ? Number(req.query.expiration) : null;
+  const expiration = rawExp !== null && Number.isFinite(rawExp) && rawExp > 0 ? Math.trunc(rawExp) : null;
+  const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+
+  try {
+    const gex = await getGammaExposure(ticker, { expiration, forceRefresh });
+    res.json(gex);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gamma exposure lookup failed';
+    const status = msg.toLowerCase().includes('required') ? 400 : 502;
+    res.status(status).json({ error: msg });
+  }
+});
+
+router.get('/sectors', async (req, res) => {
+  const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+  try {
+    const data = await getSectorRotation({ forceRefresh });
+    res.json(data);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Sector rotation lookup failed';
+    res.status(502).json({ error: msg });
   }
 });
 

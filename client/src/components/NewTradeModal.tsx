@@ -45,6 +45,8 @@ import {
   type TradeFormData,
 } from '../types/trading';
 import { ChartDropzone } from './ChartDropzone';
+import { GammaExposureCard } from './GammaExposureCard';
+import { SectorRotationCard } from './SectorRotationCard';
 
 interface NewTradeModalProps {
   portfolio: PortfolioSummary | null;
@@ -255,6 +257,9 @@ export function NewTradeModal({
     )
   );
   const [snapshot, setSnapshot] = useState<MarketSnapshot | null>(null);
+  const [gexTicker, setGexTicker] = useState<string>(() =>
+    (editingTrade?.ticker || '').trim().toUpperCase()
+  );
   const [lookupError, setLookupError] = useState<string | null>(null);
   const [searchResults, setSearchResults] = useState<MarketSearchResult[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -564,6 +569,7 @@ export function NewTradeModal({
     try {
       const snap = await api.lookupTicker(clean);
       setSnapshot(snap);
+      setGexTicker(snap.ticker);
       setForm((prev) => {
         const nextEntryPrice = editingTrade ? prev.entry_price : snap.currentPrice;
         const nextBouncePct = calcBouncePct(nextEntryPrice, prev.local_low_price);
@@ -1956,7 +1962,7 @@ export function NewTradeModal({
                   <Sparkles className="h-3.5 w-3.5 text-[#A1A1AA]" />
                   Live Strategy Guardrails
                 </h4>
-                <div className="max-h-[340px] space-y-1.5 overflow-y-auto pr-1">
+                <div className="max-h-[260px] space-y-1.5 overflow-y-auto pr-1">
                   {guardrails.items.map((item) => {
                     const styles =
                       item.severity === 'error'
@@ -1991,6 +1997,12 @@ export function NewTradeModal({
                   })}
                 </div>
               </div>
+
+              {/* Options Gamma Exposure (Barchart-Style Walls & Flip) */}
+              <GammaExposureCard ticker={form.ticker} autoLoadTicker={gexTicker} />
+
+              {/* Uniform Sector Rotation Heatmap (11 SPDRs + Benchmarks) */}
+              <SectorRotationCard sector={form.sector} />
             </div>
 
             {/* Footer Actions */}

@@ -2,6 +2,15 @@ import {
   DEFAULT_BENCHMARK_TICKER,
   normalizeBenchmarkTicker,
 } from '../../shared/portfolioAnalytics.js';
+import {
+  computeGammaExposure,
+  DEFAULT_GEX_EXPIRATION_COUNT,
+  selectDefaultExpirations,
+} from '../../shared/gammaExposure.js';
+import {
+  ALL_SECTOR_ROTATION_ETFS,
+  calcTimeframeReturns,
+} from '../../shared/sectorRotation.js';
 
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -9,7 +18,10 @@ const USER_AGENT =
 const SNAPSHOT_TTL_MS = 60 * 1000;
 const SEARCH_TTL_MS = 2 * 60 * 1000;
 const FX_TTL_MS = 10 * 60 * 1000;
+const GEX_TTL_MS = 5 * 60 * 1000;
+const SECTOR_ROTATION_TTL_MS = 3 * 60 * 1000;
 const MAX_SEARCH_CACHE_ENTRIES = 100;
+const MAX_GEX_CACHE_ENTRIES = 60;
 const CRUMB_TTL_MS = 30 * 60 * 1000;
 
 const ALLOWED_SEARCH_TYPES = new Set(['EQUITY', 'ETF', 'MUTUALFUND', 'INDEX']);
@@ -18,6 +30,8 @@ const PRIMARY_SEARCH_TYPES = new Set(['EQUITY', 'ETF']);
 const snapshotCache = new Map();
 const searchCache = new Map();
 const fxCache = new Map();
+const gexCache = new Map();
+let sectorRotationCache = { ts: 0, data: null };
 let crumbCache = { crumb: null, cookie: null, fetchedAt: 0 };
 
 export function normalizeCurrency(raw, fallback = 'USD') {
@@ -656,4 +670,279 @@ export async function getBenchmarkHistory(database, rawTicker, fromDate, toDate)
     fetchedAt: new Date().toISOString(),
     warning,
   };
+}
+
+async function fetchYahooOptionsPage(symbol, expirationEpoch = null, retryOnAuth = true) {
+  const auth = await getYahooCrumb();
+  const hosts = ['query1.finance.yahoo.com', 'query2.finance.yahoo.com'];
+  let lastErr = null;
+
+  for (const host of hosts) {
+    try {
+      const params = new URLSearchParams();
+      if (expirationEpoch !== null && Number.isFinite(Number(expirationEpoch))) {
+        params.set('date', String(Math.trunc(Number(expirationEpoch))));
+      }
+      if (auth?.crumb) {
+        params.set('crumb', auth.crumb);
+      }
+      const qs = params.toString() ? `?${params.toString()}` : '';
+      const url = `https://${host}/v7/finance/options/${encodeURIComponent(symbol)}${qs}`;
+
+      const headers = {
+        'User-Agent': USER_AGENT,
+        Accept: 'application/json',
+      };
+      if (auth?.cookie) {
+        headers.Cookie = auth.cookie;
+      }
+
+      const res = await fetch(url, {
+        headers,
+        signal: AbortSignal.timeout(10000),
+      });
+
+      if ((res.status === 401 || res.status === 403) && retryOnAuth) {
+        crumbCache = { crumb: null, cookie: null, fetchedAt: 0 };
+        return fetchYahooOptionsPage(symbol, expirationEpoch, false);
+      }
+
+      if (res.status === 404) {
+        return null;
+      }
+
+      if (!res.ok) {
+        lastErr = new Error(`Yahoo options HTTP ${res.status}`);
+        continue;
+      }
+
+      const data = await res.json();
+      const result = data?.optionChain?.result?.[0];
+      return result || null;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  if (lastErr) throw lastErr;
+  return null;
+}
+
+export async function getGammaExposure(rawTicker, options = {}) {
+  const ticker = String(rawTicker || '').trim().toUpperCase();
+  if (!ticker) {
+    throw new Error('Ticker symbol is required');
+  }
+
+  const parsedExp =
+    options.expiration !== undefined && options.expiration !== null && options.expiration !== ''
+      ? Number(options.expiration)
+      : null;
+  const selectedExpiration =
+    parsedExp !== null && Number.isFinite(parsedExp) && parsedExp > 0 ? Math.trunc(parsedExp) : null;
+  const scope = selectedExpiration ? 'single' : 'near4';
+  const cacheKey = `${ticker}:${selectedExpiration ?? 'near4'}`;
+
+  if (!options.forceRefresh) {
+    const cached = gexCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < GEX_TTL_MS) {
+      return cached.data;
+    }
+  }
+
+  const firstPage = await fetchYahooOptionsPage(ticker, selectedExpiration);
+  const nowMs = Date.now();
+
+  if (!firstPage) {
+    const empty = computeGammaExposure({
+      ticker,
+      spotPrice: 0,
+      expirations: [],
+      allExpirationEpochs: [],
+      scope,
+      selectedExpiration,
+      nowMs,
+    });
+    return empty;
+  }
+
+  const quote = firstPage.quote || {};
+  const spotPrice = Number(quote.regularMarketPrice ?? quote.postMarketPrice ?? quote.preMarketPrice ?? 0);
+  const currency = normalizeCurrency(quote.currency, 'USD');
+  const rawDivYield = Number(quote.trailingAnnualDividendYield ?? 0);
+  const dividendYield =
+    Number.isFinite(rawDivYield) && rawDivYield > 0 && rawDivYield < 0.25 ? rawDivYield : 0;
+
+  const allExpirationEpochs = Array.isArray(firstPage.expirationDates)
+    ? firstPage.expirationDates.map((v) => Number(v)).filter((v) => Number.isFinite(v) && v > 0)
+    : [];
+
+  if (allExpirationEpochs.length === 0 || !Number.isFinite(spotPrice) || spotPrice <= 0) {
+    const empty = computeGammaExposure({
+      ticker: firstPage.underlyingSymbol || ticker,
+      spotPrice: Number.isFinite(spotPrice) ? spotPrice : 0,
+      currency,
+      dividendYield,
+      expirations: [],
+      allExpirationEpochs,
+      scope,
+      selectedExpiration,
+      nowMs,
+    });
+    if (gexCache.size >= MAX_GEX_CACHE_ENTRIES) {
+      const oldestKey = gexCache.keys().next().value;
+      if (oldestKey !== undefined) gexCache.delete(oldestKey);
+    }
+    gexCache.set(cacheKey, { ts: nowMs, data: empty });
+    return empty;
+  }
+
+  const firstChain = firstPage.options?.[0] || null;
+  const firstChainEpoch = Number(firstChain?.expirationDate ?? 0);
+  const fetchedByEpoch = new Map();
+  if (firstChain && firstChainEpoch > 0) {
+    fetchedByEpoch.set(firstChainEpoch, {
+      expirationEpoch: firstChainEpoch,
+      calls: Array.isArray(firstChain.calls) ? firstChain.calls : [],
+      puts: Array.isArray(firstChain.puts) ? firstChain.puts : [],
+    });
+  }
+
+  const targetEpochs = selectedExpiration
+    ? [selectedExpiration]
+    : selectDefaultExpirations(allExpirationEpochs, nowMs, DEFAULT_GEX_EXPIRATION_COUNT);
+
+  const missingEpochs = targetEpochs.filter((epoch) => !fetchedByEpoch.has(epoch));
+  if (missingEpochs.length > 0) {
+    const settled = await Promise.allSettled(
+      missingEpochs.map((epoch) => fetchYahooOptionsPage(ticker, epoch))
+    );
+    for (let i = 0; i < settled.length; i += 1) {
+      const outcome = settled[i];
+      if (outcome.status === 'fulfilled' && outcome.value?.options?.[0]) {
+        const chain = outcome.value.options[0];
+        const epoch = Number(chain.expirationDate ?? missingEpochs[i]);
+        if (epoch > 0) {
+          fetchedByEpoch.set(epoch, {
+            expirationEpoch: epoch,
+            calls: Array.isArray(chain.calls) ? chain.calls : [],
+            puts: Array.isArray(chain.puts) ? chain.puts : [],
+          });
+        }
+      }
+    }
+  }
+
+  const expirations = targetEpochs
+    .map((epoch) => fetchedByEpoch.get(epoch))
+    .filter(Boolean);
+
+  const payload = computeGammaExposure({
+    ticker: firstPage.underlyingSymbol || ticker,
+    spotPrice,
+    currency,
+    dividendYield,
+    expirations,
+    allExpirationEpochs,
+    scope,
+    selectedExpiration,
+    nowMs,
+  });
+
+  if (gexCache.size >= MAX_GEX_CACHE_ENTRIES) {
+    const oldestKey = gexCache.keys().next().value;
+    if (oldestKey !== undefined) gexCache.delete(oldestKey);
+  }
+  gexCache.set(cacheKey, { ts: nowMs, data: payload });
+  return payload;
+}
+
+async function fetchShortChartCloses(symbol) {
+  const hosts = ['query1.finance.yahoo.com', 'query2.finance.yahoo.com'];
+  let lastErr = null;
+
+  for (const host of hosts) {
+    try {
+      const url = `https://${host}/v8/finance/chart/${encodeURIComponent(symbol)}?range=2mo&interval=1d`;
+      const res = await fetch(url, {
+        headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!res.ok) {
+        lastErr = new Error(`Yahoo chart HTTP ${res.status}`);
+        continue;
+      }
+      const data = await res.json();
+      const result = data?.chart?.result?.[0];
+      if (!result) {
+        lastErr = new Error(data?.chart?.error?.description || `No chart for ${symbol}`);
+        continue;
+      }
+
+      const meta = result.meta || {};
+      const timestamps = Array.isArray(result.timestamp) ? result.timestamp : [];
+      const rawCloses = result.indicators?.quote?.[0]?.close || [];
+
+      const byDay = new Map();
+      for (let i = 0; i < timestamps.length; i += 1) {
+        const ts = Number(timestamps[i]);
+        const closeVal = Number(rawCloses[i]);
+        if (!Number.isFinite(ts) || !Number.isFinite(closeVal) || closeVal <= 0) continue;
+        const dayKey = new Date(ts * 1000).toISOString().slice(0, 10);
+        byDay.set(dayKey, closeVal);
+      }
+
+      const dailyCloses = Array.from(byDay.entries())
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map((entry) => entry[1]);
+
+      const currentPrice = Number(meta.regularMarketPrice ?? dailyCloses[dailyCloses.length - 1]);
+      return calcTimeframeReturns(dailyCloses, currentPrice);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  throw lastErr || new Error(`Failed to fetch ${symbol}`);
+}
+
+export async function getSectorRotation(options = {}) {
+  const now = Date.now();
+  if (!options.forceRefresh && sectorRotationCache.data && now - sectorRotationCache.ts < SECTOR_ROTATION_TTL_MS) {
+    return sectorRotationCache.data;
+  }
+
+  const settled = await Promise.allSettled(
+    ALL_SECTOR_ROTATION_ETFS.map((meta) => fetchShortChartCloses(meta.ticker))
+  );
+
+  let okCount = 0;
+  const tiles = ALL_SECTOR_ROTATION_ETFS.map((meta, idx) => {
+    const outcome = settled[idx];
+    if (outcome.status === 'fulfilled') {
+      if (outcome.value.price !== null) okCount += 1;
+      return { ...meta, ...outcome.value };
+    }
+    return {
+      ...meta,
+      price: null,
+      change1dPct: null,
+      change5dPct: null,
+      change1mPct: null,
+    };
+  });
+
+  if (okCount === 0) {
+    throw new Error('Unable to fetch sector rotation data from Yahoo Finance');
+  }
+
+  const payload = {
+    benchmarks: tiles.filter((t) => t.group === 'benchmark'),
+    riskOn: tiles.filter((t) => t.group === 'risk_on'),
+    riskOff: tiles.filter((t) => t.group === 'risk_off'),
+    fetchedAt: new Date(now).toISOString(),
+  };
+
+  sectorRotationCache = { ts: now, data: payload };
+  return payload;
 }

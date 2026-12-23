@@ -5,6 +5,7 @@ import type {
   CsvImportCommitResponse,
   CsvImportPreviewResponse,
   FxRateResponse,
+  GammaExposureResponse,
   IbkrConfigStatus,
   IbkrSyncResult,
   MarketRefreshResult,
@@ -12,6 +13,7 @@ import type {
   MarketSnapshot,
   MonthlyNote,
   PortfolioSummary,
+  SectorRotationResponse,
   Trade,
   TradeFormData,
 } from '../types/trading';
@@ -268,6 +270,18 @@ export const api = {
 
   lookupTicker: (ticker: string) =>
     request<MarketSnapshot>(`/api/market/lookup?ticker=${encodeURIComponent(ticker)}`),
+
+  getGammaExposure: (ticker: string, options?: { expiration?: number | null; refresh?: boolean }) => {
+    const qs = new URLSearchParams({ ticker });
+    if (options?.expiration) qs.set('expiration', String(options.expiration));
+    if (options?.refresh) qs.set('refresh', '1');
+    return request<GammaExposureResponse>(`/api/market/gex?${qs.toString()}`);
+  },
+
+  getSectorRotation: (options?: { refresh?: boolean }) => {
+    const suffix = options?.refresh ? '?refresh=1' : '';
+    return request<SectorRotationResponse>(`/api/market/sectors${suffix}`);
+  },
 
   refreshActivePrices: () =>
     request<MarketRefreshResult>('/api/market/refresh-active', {

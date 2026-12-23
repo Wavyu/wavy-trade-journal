@@ -11,7 +11,9 @@
     --tooltip-text: #f5f5f7;
     --tooltip-shadow: 0 12px 32px rgba(0, 0, 0, 0.7);
     --chart-equity: #f5f5f7;
-    --chart-grid: rgba(255, 255, 255, 0.06);
+    --chart-grid: rgba(255, 255, 255, 0.08);
+    --chart-axis-text: #a1a1aa;
+    --chart-zero-line: rgba(245, 245, 247, 0.38);
   }
 
   html[data-titlebar-overlay="true"],
@@ -26,7 +28,9 @@
     --tooltip-text: #1d1d1f;
     --tooltip-shadow: 0 12px 32px rgba(15, 23, 42, 0.14);
     --chart-equity: #1d1d1f;
-    --chart-grid: rgba(15, 23, 42, 0.08);
+    --chart-grid: rgba(15, 23, 42, 0.09);
+    --chart-axis-text: #52525b;
+    --chart-zero-line: rgba(15, 23, 42, 0.36);
   }
 
   html,

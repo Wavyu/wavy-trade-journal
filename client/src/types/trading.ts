@@ -347,6 +347,69 @@ export interface MarketRefreshResult {
   failed: Array<{ ticker: string; error: string }>;
 }
 
+export interface GammaStrikeRow {
+  strike: number;
+  callGex: number;
+  putGex: number;
+  netGex: number;
+  aggregateGex?: number;
+  callOi: number;
+  putOi: number;
+  callVolume?: number;
+  putVolume?: number;
+}
+
+export interface GammaExpirationInfo {
+  epoch: number;
+  date: string;
+}
+
+export interface GammaExposureResponse {
+  available: boolean;
+  ticker: string;
+  currency: string;
+  spotPrice: number;
+  scope: 'near4' | 'single';
+  selectedExpiration: number | null;
+  usedExpirations: GammaExpirationInfo[];
+  availableExpirations: GammaExpirationInfo[];
+  callWall: number | null;
+  putWall: number | null;
+  gammaFlip: number | null;
+  totalCallGex: number;
+  totalPutGex: number;
+  totalNetGex: number;
+  totalCallOi: number;
+  totalPutOi: number;
+  regime: 'POSITIVE' | 'NEGATIVE' | 'NEUTRAL';
+  strikes: GammaStrikeRow[];
+  ivRepairedCount: number;
+  fetchedAt: string;
+  reason?: string;
+}
+
+export type SectorRotationTimeframe = '1d' | '5d' | '1m';
+
+export interface SectorRotationTile {
+  ticker: string;
+  name: string;
+  shortName: string;
+  group: 'benchmark' | 'risk_on' | 'risk_off';
+  rotationType: string;
+  topHoldings: string;
+  price: number | null;
+  change1dPct: number | null;
+  change5dPct: number | null;
+  change1mPct: number | null;
+}
+
+export interface SectorRotationResponse {
+  benchmarks: SectorRotationTile[];
+  riskOn: SectorRotationTile[];
+  riskOff: SectorRotationTile[];
+  fetchedAt: string;
+}
+
 export type TradeFormData = Omit<
   Trade,
   | 'id'
