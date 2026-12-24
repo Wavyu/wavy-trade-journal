@@ -1,6 +1,7 @@
 import type {
   BackupLimits,
   BenchmarkHistoryResponse,
+  ComparisonBundleResponse,
   CsvBrokerHint,
   CsvImportCommitResponse,
   CsvImportPreviewResponse,
@@ -12,6 +13,7 @@ import type {
   MarketSearchResult,
   MarketSnapshot,
   MonthlyNote,
+  PersistedCompareState,
   PortfolioSummary,
   SectorRotationResponse,
   Trade,
@@ -283,6 +285,17 @@ export const api = {
     return request<SectorRotationResponse>(`/api/market/sectors${suffix}`);
   },
 
+  compareTickers: (payload: {
+    tickers: string[];
+    activeTickers?: string[];
+    baseCurrency?: string;
+    refresh?: boolean;
+  }) =>
+    request<ComparisonBundleResponse>('/api/market/compare', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   refreshActivePrices: () =>
     request<MarketRefreshResult>('/api/market/refresh-active', {
       method: 'POST',
@@ -336,6 +349,14 @@ export const api = {
 
   deleteBackgroundImage: () =>
     request<UiPreferences>('/api/preferences/background', { method: 'DELETE' }),
+
+  getCompareState: () => request<PersistedCompareState>('/api/preferences/compare'),
+
+  saveCompareState: (data: PersistedCompareState) =>
+    request<PersistedCompareState>('/api/preferences/compare', {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
 
   previewCsvImport: (data: {
     csvText: string;

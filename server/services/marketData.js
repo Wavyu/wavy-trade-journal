@@ -11,6 +11,10 @@ import {
   ALL_SECTOR_ROTATION_ETFS,
   calcTimeframeReturns,
 } from '../../shared/sectorRotation.js';
+import {
+  buildCorrelationMatrices,
+  MAX_COMPARE_CANDIDATES,
+} from '../../shared/stockComparison.js';
 
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -20,8 +24,10 @@ const SEARCH_TTL_MS = 2 * 60 * 1000;
 const FX_TTL_MS = 10 * 60 * 1000;
 const GEX_TTL_MS = 5 * 60 * 1000;
 const SECTOR_ROTATION_TTL_MS = 3 * 60 * 1000;
+const DAILY_SERIES_TTL_MS = 15 * 60 * 1000;
 const MAX_SEARCH_CACHE_ENTRIES = 100;
 const MAX_GEX_CACHE_ENTRIES = 60;
+const MAX_DAILY_SERIES_CACHE_ENTRIES = 80;
 const CRUMB_TTL_MS = 30 * 60 * 1000;
 
 const ALLOWED_SEARCH_TYPES = new Set(['EQUITY', 'ETF', 'MUTUALFUND', 'INDEX']);
@@ -31,6 +37,7 @@ const snapshotCache = new Map();
 const searchCache = new Map();
 const fxCache = new Map();
 const gexCache = new Map();
+const dailySeriesCache = new Map();
 let sectorRotationCache = { ts: 0, data: null };
 let crumbCache = { crumb: null, cookie: null, fetchedAt: 0 };
 
@@ -945,4 +952,184 @@ export async function getSectorRotation(options = {}) {
 
   sectorRotationCache = { ts: now, data: payload };
   return payload;
+}
+
+async function fetchDailySeries(symbol, forceRefresh = false) {
+  const clean = String(symbol || '').trim().toUpperCase();
+  if (!clean) return [];
+
+  const now = Date.now();
+  if (!forceRefresh) {
+    const cached = dailySeriesCache.get(clean);
+    if (cached && now - cached.ts < DAILY_SERIES_TTL_MS) {
+      return cached.data;
+    }
+  }
+
+  const hosts = ['query1.finance.yahoo.com', 'query2.finance.yahoo.com'];
+  let lastErr = null;
+
+  for (const host of hosts) {
+    try {
+      const url = `https://${host}/v8/finance/chart/${encodeURIComponent(clean)}?range=1y&interval=1d`;
+      const res = await fetch(url, {
+        headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!res.ok) {
+        lastErr = new Error(`Yahoo daily series HTTP ${res.status}`);
+        continue;
+      }
+      const data = await res.json();
+      const result = data?.chart?.result?.[0];
+      if (!result) {
+        lastErr = new Error(data?.chart?.error?.description || `No chart for ${clean}`);
+        continue;
+      }
+
+      const timestamps = Array.isArray(result.timestamp) ? result.timestamp : [];
+      const adjCloses = result.indicators?.adjclose?.[0]?.adjclose;
+      const rawCloses = result.indicators?.quote?.[0]?.close || [];
+      const useAdj = Array.isArray(adjCloses) && adjCloses.length === timestamps.length;
+
+      const byDay = new Map();
+      for (let i = 0; i < timestamps.length; i += 1) {
+        const ts = Number(timestamps[i]);
+        const closeVal = Number(useAdj ? adjCloses[i] ?? rawCloses[i] : rawCloses[i]);
+        if (!Number.isFinite(ts) || !Number.isFinite(closeVal) || closeVal <= 0) continue;
+        const dayKey = new Date(ts * 1000).toISOString().slice(0, 10);
+        byDay.set(dayKey, Number(closeVal.toFixed(4)));
+      }
+
+      const points = Array.from(byDay.entries())
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([date, close]) => ({ date, close }));
+
+      if (dailySeriesCache.size >= MAX_DAILY_SERIES_CACHE_ENTRIES) {
+        const oldestKey = dailySeriesCache.keys().next().value;
+        if (oldestKey !== undefined) dailySeriesCache.delete(oldestKey);
+      }
+      dailySeriesCache.set(clean, { ts: now, data: points });
+      return points;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  throw lastErr || new Error(`Failed to fetch daily series for ${clean}`);
+}
+
+export async function getComparisonBundle({
+  candidateTickers = [],
+  activeTickers = [],
+  baseCurrency = 'USD',
+  forceRefresh = false,
+} = {}) {
+  const cleanCandidates = Array.from(
+    new Set(
+      (candidateTickers || [])
+        .map((t) => String(t || '').trim().toUpperCase())
+        .filter(Boolean)
+    )
+  ).slice(0, MAX_COMPARE_CANDIDATES);
+
+  if (cleanCandidates.length === 0) {
+    throw new Error('At least one ticker symbol is required for comparison');
+  }
+
+  const cleanActive = Array.from(
+    new Set(
+      (activeTickers || [])
+        .map((t) => String(t || '').trim().toUpperCase())
+        .filter(Boolean)
+    )
+  ).slice(0, 12);
+
+  const candidateSettled = await Promise.allSettled(
+    cleanCandidates.map(async (rawTicker) => {
+      const snap = await getTickerSnapshot(rawTicker, {
+        allowFuzzyFallback: true,
+        baseCurrency,
+      });
+      const resolved = snap.ticker;
+      const [gexRes, seriesRes] = await Promise.allSettled([
+        getGammaExposure(resolved, { forceRefresh }),
+        fetchDailySeries(resolved, forceRefresh),
+      ]);
+
+      const rawGex = gexRes.status === 'fulfilled' ? gexRes.value : null;
+      const gex = rawGex
+        ? {
+            available: Boolean(rawGex.available),
+            regime: rawGex.regime,
+            spotPrice: rawGex.spotPrice,
+            gammaFlip: rawGex.gammaFlip,
+            putWall: rawGex.putWall,
+            callWall: rawGex.callWall,
+            totalNetGex: rawGex.totalNetGex,
+          }
+        : null;
+
+      return {
+        inputTicker: rawTicker,
+        candidate: {
+          ...snap,
+          gex,
+        },
+        series: seriesRes.status === 'fulfilled' ? seriesRes.value : [],
+      };
+    })
+  );
+
+  const candidates = [];
+  const failed = [];
+  const seriesByTicker = {};
+  const seenResolved = new Set();
+
+  for (let i = 0; i < candidateSettled.length; i += 1) {
+    const rawTicker = cleanCandidates[i];
+    const outcome = candidateSettled[i];
+    if (outcome.status === 'fulfilled') {
+      const { candidate, series } = outcome.value;
+      if (!seenResolved.has(candidate.ticker)) {
+        seenResolved.add(candidate.ticker);
+        candidates.push(candidate);
+        seriesByTicker[candidate.ticker] = series;
+      }
+    } else {
+      failed.push({
+        ticker: rawTicker,
+        error: outcome.reason instanceof Error ? outcome.reason.message : 'Lookup failed',
+      });
+    }
+  }
+
+  // Fetch daily series for active real holdings not already fetched as candidates
+  const missingActive = cleanActive.filter((t) => !seriesByTicker[t]);
+  if (missingActive.length > 0) {
+    const activeSettled = await Promise.allSettled(
+      missingActive.map(async (t) => ({
+        ticker: t,
+        series: await fetchDailySeries(t, forceRefresh),
+      }))
+    );
+    for (const outcome of activeSettled) {
+      if (outcome.status === 'fulfilled') {
+        seriesByTicker[outcome.value.ticker] = outcome.value.series;
+      }
+    }
+  }
+
+  const matrixTickers = Array.from(
+    new Set([...candidates.map((c) => c.ticker), ...cleanActive])
+  );
+  const correlationMatrices = buildCorrelationMatrices(seriesByTicker, matrixTickers);
+
+  return {
+    candidates,
+    failed,
+    activeTickers: cleanActive,
+    correlationMatrices,
+    fetchedAt: new Date().toISOString(),
+  };
 }

@@ -1,18 +1,26 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertOctagon,
   AlertTriangle,
   CheckCircle2,
+  GitCompareArrows,
   Info,
   RefreshCw,
   Save,
   Search,
   ShieldCheck,
   Sparkles,
+  Trophy,
   X,
 } from 'lucide-react';
+import {
+  DEFAULT_CORRELATION_WINDOW,
+  MAX_COMPARE_CANDIDATES,
+  rankPortfolioCombinations,
+} from '../../../shared/stockComparison.js';
 import { api } from '../lib/api';
 import { getLocalTodayIso } from '../lib/calendar';
+import { useTabCarousel } from '../lib/useTabCarousel';
 import {
   addTradingDays,
   calcBouncePct,
@@ -35,11 +43,16 @@ import {
   SKIP_REASON_PRESETS,
   SUPPORTED_CURRENCIES,
   type AnalystRating,
+  type CompareCandidateData,
+  type CompareManualChecklist,
+  type ComparePreferences,
   type EntryLineType,
   type MarketSearchResult,
   type MarketSnapshot,
   type MarketStructure,
+  type PersistedCompareState,
   type PortfolioSummary,
+  type SuggestedTradePick,
   type Timeframe,
   type Trade,
   type TradeFormData,
@@ -47,6 +60,32 @@ import {
 import { ChartDropzone } from './ChartDropzone';
 import { GammaExposureCard } from './GammaExposureCard';
 import { SectorRotationCard } from './SectorRotationCard';
+import { DEFAULT_MANUAL_CHECKLIST, StockCompareView } from './StockCompareView';
+
+type TradeModalTab = 'compare' | 'real' | 'paper';
+const MODAL_TABS: readonly TradeModalTab[] = ['compare', 'real', 'paper'];
+// Session-only tab memory: persists across closing/reopening the modal, resets when the app closes
+let lastSessionModalTab: TradeModalTab = 'real';
+
+const DEFAULT_COMPARE_PREFERENCES: ComparePreferences = {
+  slotsToFill: null,
+  diversifySectors: true,
+  maxSwingPool: false,
+  riskProfile: 'balanced',
+  correlationPreference: -1,
+  correlationWindow: DEFAULT_CORRELATION_WINDOW,
+};
+
+const EMPTY_COMPARE_STATE: PersistedCompareState = {
+  tickers: [],
+  manualChecklists: {},
+  preferences: DEFAULT_COMPARE_PREFERENCES,
+  bundle: null,
+};
+
+// In-memory mirror hydrated from disk (/api/preferences/compare) so reopening the modal is instant
+// while persisting across full desktop app shutdowns (independent of Electron's ephemeral port)
+let sessionCompareCache: PersistedCompareState | null = null;
 
 interface NewTradeModalProps {
   portfolio: PortfolioSummary | null;
@@ -223,9 +262,25 @@ export function NewTradeModal({
     }
     return 2500;
   })();
-  const [form, setForm] = useState<TradeFormData>(() =>
-    buildInitialForm(editingTrade, initialEntryDate, baseCurrency, defaultPositionSize)
-  );
+  const [activeModalTab, setActiveModalTab] = useState<TradeModalTab>(() => {
+    if (editingTrade) {
+      return editingTrade.is_paper ? 'paper' : 'real';
+    }
+    return lastSessionModalTab;
+  });
+  const modalCardRef = useRef<HTMLDivElement>(null);
+  const [form, setForm] = useState<TradeFormData>(() => {
+    const initial = buildInitialForm(editingTrade, initialEntryDate, baseCurrency, defaultPositionSize);
+    if (!editingTrade && lastSessionModalTab === 'paper') {
+      return {
+        ...initial,
+        is_paper: true,
+        is_demo: false,
+        review_due_date: addTradingDays(initial.entry_date, 10) || null,
+      };
+    }
+    return initial;
+  });
   const [stopLossPct, setStopLossPct] = useState<number>(() => {
     if (editingTrade && editingTrade.entry_price > 0 && editingTrade.stop_loss_price > 0) {
       const pct = ((editingTrade.entry_price - editingTrade.stop_loss_price) / editingTrade.entry_price) * 100;
@@ -256,6 +311,14 @@ export function NewTradeModal({
         (editingTrade.ibkr_source || (editingTrade.fees_usd ?? 0) > 0)
     )
   );
+  const [compareState, setCompareState] = useState<PersistedCompareState>(
+    () => sessionCompareCache ?? EMPTY_COMPARE_STATE
+  );
+  const [compareHydrated, setCompareHydrated] = useState<boolean>(() => sessionCompareCache !== null);
+  const [compareLoading, setCompareLoading] = useState(false);
+  const [compareError, setCompareError] = useState<string | null>(null);
+  const compareReqIdRef = useRef(0);
+  const skipNextCompareSaveRef = useRef(true);
   const [snapshot, setSnapshot] = useState<MarketSnapshot | null>(null);
   const [gexTicker, setGexTicker] = useState<string>(() =>
     (editingTrade?.ticker || '').trim().toUpperCase()
@@ -621,39 +684,448 @@ export function NewTradeModal({
     void handleTickerLookup(item.symbol);
   };
 
+  const activeRealTickers = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          activeTrades
+            .filter((t) => !t.is_demo && !t.is_paper)
+            .map((t) => String(t.ticker || '').trim().toUpperCase())
+            .filter(Boolean)
+        )
+      ),
+    [activeTrades]
+  );
+
+  // Hydrate Compare state from disk on first open after app launch
+  useEffect(() => {
+    if (compareHydrated) return;
+    let cancelled = false;
+    api
+      .getCompareState()
+      .then((saved) => {
+        if (cancelled) return;
+        const normalized: PersistedCompareState = {
+          tickers: Array.isArray(saved?.tickers) ? saved.tickers : [],
+          manualChecklists: saved?.manualChecklists || {},
+          preferences: {
+            ...DEFAULT_COMPARE_PREFERENCES,
+            ...(saved?.preferences || {}),
+          },
+          bundle: saved?.bundle || null,
+        };
+        sessionCompareCache = normalized;
+        skipNextCompareSaveRef.current = true;
+        setCompareState(normalized);
+        setCompareHydrated(true);
+      })
+      .catch(() => {
+        if (!cancelled) setCompareHydrated(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [compareHydrated]);
+
+  const pendingCompareSaveRef = useRef<PersistedCompareState | null>(null);
+
+  // Persist Compare state to disk (DATA_DIR/compare-state.json) whenever modified
+  useEffect(() => {
+    if (!compareHydrated) return;
+    sessionCompareCache = compareState;
+    if (skipNextCompareSaveRef.current) {
+      skipNextCompareSaveRef.current = false;
+      return;
+    }
+    pendingCompareSaveRef.current = compareState;
+    const timer = window.setTimeout(() => {
+      const toSave = pendingCompareSaveRef.current;
+      pendingCompareSaveRef.current = null;
+      if (toSave) {
+        void api.saveCompareState(toSave).catch(() => {
+          // Ignore transient write errors
+        });
+      }
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [compareState, compareHydrated]);
+
+  // Flush any pending Compare save immediately if the modal unmounts before the debounce fires
+  useEffect(() => {
+    return () => {
+      const toSave = pendingCompareSaveRef.current;
+      pendingCompareSaveRef.current = null;
+      if (toSave) {
+        void api.saveCompareState(toSave).catch(() => {});
+      }
+    };
+  }, []);
+
+  const fetchCompareBundle = useCallback(
+    async (tickersToFetch: string[], forceRefresh = false) => {
+      const clean = Array.from(
+        new Set(tickersToFetch.map((t) => t.trim().toUpperCase()).filter(Boolean))
+      ).slice(0, MAX_COMPARE_CANDIDATES);
+
+      if (clean.length === 0) {
+        setCompareState((prev) => ({ ...prev, bundle: null }));
+        setCompareError(null);
+        setCompareLoading(false);
+        return;
+      }
+
+      const reqId = ++compareReqIdRef.current;
+      setCompareLoading(true);
+      setCompareError(null);
+      try {
+        const res = await api.compareTickers({
+          tickers: clean,
+          activeTickers: activeRealTickers,
+          baseCurrency,
+          refresh: forceRefresh,
+        });
+        if (compareReqIdRef.current === reqId) {
+          const resolvedTickers =
+            res.candidates.length > 0
+              ? Array.from(new Set(res.candidates.map((c) => c.ticker)))
+              : clean;
+          setCompareState((prev) => ({
+            ...prev,
+            tickers: resolvedTickers,
+            bundle: res,
+          }));
+        }
+      } catch (err) {
+        if (compareReqIdRef.current === reqId) {
+          setCompareError(err instanceof Error ? err.message : 'Stock comparison failed');
+        }
+      } finally {
+        if (compareReqIdRef.current === reqId) {
+          setCompareLoading(false);
+        }
+      }
+    },
+    [activeRealTickers, baseCurrency]
+  );
+
+  const handleCommitModalTab = useCallback(
+    (nextTab: TradeModalTab) => {
+      setActiveModalTab(nextTab);
+      if (!editingTrade) {
+        lastSessionModalTab = nextTab;
+      }
+      if (nextTab === 'real' || nextTab === 'paper') {
+        const nextIsPaper = nextTab === 'paper';
+        setForm((prev) => {
+          if (Boolean(prev.is_paper) === nextIsPaper) return prev;
+          return {
+            ...prev,
+            is_paper: nextIsPaper,
+            is_demo: nextIsPaper ? false : prev.is_demo,
+            review_due_date: nextIsPaper
+              ? prev.review_due_date || addTradingDays(prev.entry_date, 10) || null
+              : null,
+          };
+        });
+      }
+    },
+    [editingTrade]
+  );
+
+  const {
+    carouselRef: modalCarouselRef,
+    activeIndex: modalTabIndex,
+    previewIndex: modalPreviewIndex,
+    displayedTab: displayedModalTab,
+    isDragging: isDraggingModalTabs,
+    slideDirection: modalSlideDirection,
+    clearSlideDirection: clearModalSlideDirection,
+    navigateToTab: navigateModalTab,
+    carouselHandlers: modalCarouselHandlers,
+  } = useTabCarousel<TradeModalTab>({
+    tabs: MODAL_TABS,
+    activeTab: activeModalTab,
+    onChangeTab: handleCommitModalTab,
+    disabled: Boolean(editingTrade?.ibkr_source),
+    insideDialog: true,
+    outsideWheelScopeRef: modalCardRef,
+  });
+
+  const activeTickersSig = activeRealTickers.join(',');
+  const bundleActiveSig = (compareState.bundle?.activeTickers || []).join(',');
+  useEffect(() => {
+    if (activeModalTab !== 'compare') return;
+    if (compareState.tickers.length === 0) return;
+    if (!compareState.bundle || bundleActiveSig !== activeTickersSig) {
+      void fetchCompareBundle(compareState.tickers, false);
+    }
+  }, [activeModalTab, compareState.tickers, compareState.bundle, bundleActiveSig, activeTickersSig, fetchCompareBundle]);
+
+  const handleCompareAddTicker = (rawTicker: string) => {
+    const clean = rawTicker.trim().toUpperCase();
+    if (!clean) return;
+    if (compareState.tickers.includes(clean) || compareState.tickers.length >= MAX_COMPARE_CANDIDATES) {
+      return;
+    }
+    const nextTickers = [...compareState.tickers, clean];
+    setCompareState((prev) => ({ ...prev, tickers: nextTickers }));
+    void fetchCompareBundle(nextTickers, false);
+  };
+
+  const handleCompareRemoveTicker = (targetTicker: string) => {
+    const clean = targetTicker.trim().toUpperCase();
+    const nextTickers = compareState.tickers.filter((t) => t !== clean);
+    setCompareState((prev) => {
+      const nextManual = { ...prev.manualChecklists };
+      delete nextManual[clean];
+      const nextBundle =
+        nextTickers.length === 0
+          ? null
+          : prev.bundle
+          ? {
+              ...prev.bundle,
+              candidates: prev.bundle.candidates.filter((c) => c.ticker !== clean),
+            }
+          : null;
+      return {
+        ...prev,
+        tickers: nextTickers,
+        manualChecklists: nextManual,
+        bundle: nextBundle,
+      };
+    });
+    if (nextTickers.length > 0) {
+      void fetchCompareBundle(nextTickers, false);
+    } else {
+      setCompareError(null);
+    }
+  };
+
+  const handleCompareClearAll = () => {
+    compareReqIdRef.current += 1;
+    setCompareLoading(false);
+    setCompareError(null);
+    sessionCompareCache = EMPTY_COMPARE_STATE;
+    skipNextCompareSaveRef.current = true;
+    setCompareState(EMPTY_COMPARE_STATE);
+    void api.saveCompareState(EMPTY_COMPARE_STATE).catch(() => {});
+  };
+
+  const handleCompareUpdateManual = (ticker: string, patch: Partial<CompareManualChecklist>) => {
+    const clean = ticker.trim().toUpperCase();
+    setCompareState((prev) => ({
+      ...prev,
+      manualChecklists: {
+        ...prev.manualChecklists,
+        [clean]: {
+          ...DEFAULT_MANUAL_CHECKLIST,
+          ...(prev.manualChecklists[clean] || {}),
+          ...patch,
+        },
+      },
+    }));
+  };
+
+  const handleCompareUpdatePreferences = (patch: Partial<ComparePreferences>) => {
+    setCompareState((prev) => ({
+      ...prev,
+      preferences: {
+        ...prev.preferences,
+        ...patch,
+      },
+    }));
+  };
+
+  const compareRanking = useMemo(
+    () =>
+      rankPortfolioCombinations({
+        candidates: (compareState.bundle?.candidates || []) as unknown as Array<Record<string, unknown>>,
+        manualChecklists: compareState.manualChecklists,
+        activeHoldings: activeTrades as unknown as Array<Record<string, unknown>>,
+        correlationMatrices: compareState.bundle?.correlationMatrices || {},
+        portfolio: portfolio as unknown as Record<string, unknown> | null,
+        preferences: {
+          ...compareState.preferences,
+          slotsToFill: compareState.preferences.slotsToFill ?? undefined,
+        },
+      }),
+    [compareState.bundle, compareState.manualChecklists, compareState.preferences, activeTrades, portfolio]
+  );
+
+  const suggestedPicks = useMemo<SuggestedTradePick[]>(() => {
+    const candidates = compareState.bundle?.candidates || [];
+    if (candidates.length === 0) return [];
+
+    const best = compareRanking.bestCombo;
+    const rankMap = new Map<string, number>();
+    const allocMap = new Map<string, { nativeUsd: number; baseUsd: number; stopPct: number }>();
+    if (best) {
+      best.tickers.forEach((t, idx) => rankMap.set(t, idx + 1));
+      for (const a of best.allocations) {
+        allocMap.set(a.ticker, {
+          nativeUsd: a.recommendedNativeUsd,
+          baseUsd: a.recommendedBaseUsd,
+          stopPct: a.betaStopPct,
+        });
+      }
+    }
+
+    const picks: SuggestedTradePick[] = candidates.map((cand) => {
+      const ev = compareRanking.evaluations[cand.ticker];
+      const alloc = allocMap.get(cand.ticker);
+      return {
+        ticker: cand.ticker,
+        companyName: cand.companyName,
+        sector: cand.sector,
+        currentPrice: cand.currentPrice,
+        currency: cand.currency,
+        readinessScore: ev?.readinessScore ?? 0,
+        fitRank: rankMap.get(cand.ticker) ?? null,
+        recommendedNativeUsd: alloc?.nativeUsd ?? null,
+        recommendedBaseUsd: alloc?.baseUsd ?? null,
+        betaStopPct: alloc?.stopPct ?? ev?.betaStopPct ?? MIN_STOP_LOSS_PCT,
+        candidate: cand,
+        manual: {
+          ...DEFAULT_MANUAL_CHECKLIST,
+          ...(compareState.manualChecklists[cand.ticker] || {}),
+        },
+      };
+    });
+
+    picks.sort((a, b) => {
+      if (a.fitRank !== null && b.fitRank !== null) return a.fitRank - b.fitRank;
+      if (a.fitRank !== null) return -1;
+      if (b.fitRank !== null) return 1;
+      return b.readinessScore - a.readinessScore;
+    });
+
+    return picks;
+  }, [compareState.bundle, compareState.manualChecklists, compareRanking]);
+
+  const applyComparedPick = (
+    cand: CompareCandidateData,
+    manual: CompareManualChecklist,
+    options?: { isPaper?: boolean; recommendedNativeUsd?: number | null; betaStopPct?: number }
+  ) => {
+    const nextStopPct =
+      options?.betaStopPct && Number.isFinite(options.betaStopPct)
+        ? clampStopLossPct(options.betaStopPct)
+        : stopLossPct;
+    if (!editingTrade && options?.betaStopPct) {
+      setStopLossPct(nextStopPct);
+    }
+
+    setSearchOpen(false);
+    setSearchResults([]);
+    setSnapshot(cand);
+    setGexTicker(cand.ticker);
+
+    setForm((prev) => {
+      const nextEntryPrice = editingTrade ? prev.entry_price : cand.currentPrice;
+      const nextCurrency = (cand.currency || baseCurrency).toUpperCase();
+      const nextFx =
+        nextCurrency === baseCurrency
+          ? 1
+          : cand.fxRateToBase && cand.fxRateToBase > 0
+          ? cand.fxRateToBase
+          : 1;
+      const nextIsPaper = options?.isPaper !== undefined ? options.isPaper : prev.is_paper;
+      const nextPosSize =
+        !sharesLocked && options?.recommendedNativeUsd && options.recommendedNativeUsd > 0
+          ? options.recommendedNativeUsd
+          : prev.position_size_usd;
+
+      return {
+        ...prev,
+        is_paper: nextIsPaper,
+        is_demo: nextIsPaper ? false : prev.is_demo,
+        review_due_date: nextIsPaper
+          ? prev.review_due_date || addTradingDays(prev.entry_date, 10) || null
+          : null,
+        ticker: cand.ticker,
+        company_name: cand.companyName || prev.company_name,
+        currency: editingTrade ? prev.currency : nextCurrency,
+        fx_rate_to_base: editingTrade ? prev.fx_rate_to_base : nextFx,
+        sector: cand.sector || prev.sector,
+        current_price: cand.currentPrice,
+        entry_price: nextEntryPrice,
+        position_size_usd: nextPosSize,
+        stop_loss_price: editingTrade
+          ? prev.stop_loss_price
+          : calcStopLossPrice(cand.currentPrice, nextStopPct),
+        market_cap_m: cand.marketCapM ?? prev.market_cap_m,
+        beta_1y: cand.beta1y ?? prev.beta_1y,
+        analyst_rating: cand.analystRating ?? prev.analyst_rating,
+        rsi_14: cand.rsi14 ?? prev.rsi_14,
+        below_3ema:
+          cand.ema10 !== null && cand.ema21 !== null && cand.ema50 !== null
+            ? cand.below3Ema
+            : prev.below_3ema,
+        below_vrvp_poc: manual.below_vrvp_poc,
+        bounce_5pct_confirmed: manual.bounce_5pct_confirmed,
+        market_structure: manual.market_structure,
+        dd_score: manual.dd_score,
+        entry_line_type: manual.entry_line_type,
+        historical_respects_count: manual.historical_respects_count,
+      };
+    });
+
+    const targetTab: TradeModalTab =
+      options?.isPaper !== undefined
+        ? options.isPaper
+          ? 'paper'
+          : 'real'
+        : activeModalTab === 'paper'
+        ? 'paper'
+        : 'real';
+    navigateModalTab(targetTab);
+  };
+
+  const showSuggestedPicksDropdown =
+    searchOpen && form.ticker.trim().length === 0 && suggestedPicks.length > 0;
+  const showYahooSearchDropdown =
+    searchOpen &&
+    form.ticker.trim().length >= 2 &&
+    (searchingTickers || searchResults.length > 0);
+
   const inputCls = 'glass-input w-full rounded-lg px-2.5 py-1.5 text-xs tabular-nums';
   const labelCls = 'mb-1 block text-[11px] font-medium text-[#8E8E93]';
 
   return (
     <div
-      className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 px-3 pb-3 pt-[calc(0.75rem+var(--titlebar-height,0px))] backdrop-blur-md sm:px-5 sm:pb-5 sm:pt-[calc(1.25rem+var(--titlebar-height,0px))]"
+      className="fixed inset-0 z-40 flex items-center justify-center overscroll-y-contain bg-black/70 px-3 pb-3 pt-[calc(0.75rem+var(--titlebar-height,0px))] backdrop-blur-md sm:px-5 sm:pb-5 sm:pt-[calc(1.25rem+var(--titlebar-height,0px))]"
       onClick={() => !saving && onClose()}
       role="dialog"
       aria-modal="true"
     >
       <div
-        className="glass-modal flex max-h-[calc(100vh-1.5rem-var(--titlebar-height,0px))] w-full max-w-6xl flex-col overflow-hidden rounded-xl sm:max-h-[calc(100vh-2.5rem-var(--titlebar-height,0px))]"
+        ref={modalCardRef}
+        className="glass-modal flex h-[calc(100vh-1.5rem-var(--titlebar-height,0px))] w-full max-w-6xl flex-col overflow-hidden rounded-xl sm:h-[calc(100vh-2.5rem-var(--titlebar-height,0px))]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] px-6 py-4">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] px-6 py-4">
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-base font-semibold tracking-tight text-[#F5F5F7]">
-                {editingTrade
-                  ? `Edit ${form.is_paper ? 'Paper Trade' : 'Trade'} — ${editingTrade.ticker}`
-                  : form.is_paper
+                {displayedModalTab === 'compare'
+                  ? 'Stock Comparison & Portfolio Fit Optimizer'
+                  : editingTrade
+                  ? `Edit ${displayedModalTab === 'paper' ? 'Paper Trade' : 'Trade'} — ${editingTrade.ticker}`
+                  : displayedModalTab === 'paper'
                   ? 'New Paper Trade — Filter Test & 10-Day Revisit'
                   : 'New Swing Trade — Pre-Trade Checklist & Logger'}
               </h2>
-              {form.is_paper && (
+              {displayedModalTab === 'paper' && (
                 <span className="rounded border border-[#A78BFA]/40 bg-[#A78BFA]/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-[#C4B5FD]">
                   Paper Trade
                 </span>
               )}
             </div>
             <p className="text-xs text-[#8E8E93]">
-              Validate L1–L2–L3 trendlines, +5% reversal, VRVP POC, 3-EMA position &amp; Beta sizing before entering
+              {displayedModalTab === 'compare'
+                ? 'Compare setups, return correlations, Gamma Exposure & Beta sizing to pick the best stocks for your open slots'
+                : 'Validate L1–L2–L3 trendlines, +5% reversal, VRVP POC, 3-EMA position & Beta sizing before entering'}
             </p>
           </div>
           <div className="flex items-center gap-2.5">
@@ -665,9 +1137,26 @@ export function NewTradeModal({
               >
                 <button
                   type="button"
-                  onClick={() => updateField('is_paper', false)}
+                  onClick={() => navigateModalTab('compare')}
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                    displayedModalTab === 'compare'
+                      ? 'bg-[#64D2FF]/20 text-[#64D2FF]'
+                      : 'text-[#8E8E93] hover:text-[#D4D4D8]'
+                  }`}
+                >
+                  <GitCompareArrows className="h-3 w-3" />
+                  <span>Compare</span>
+                  {compareState.tickers.length > 0 && (
+                    <span className="rounded bg-white/10 px-1 text-[9.5px] tabular-nums">
+                      {compareState.tickers.length}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigateModalTab('real')}
                   className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                    !form.is_paper
+                    displayedModalTab === 'real'
                       ? 'bg-white/[0.14] text-[#F5F5F7]'
                       : 'text-[#8E8E93] hover:text-[#D4D4D8]'
                   }`}
@@ -676,9 +1165,9 @@ export function NewTradeModal({
                 </button>
                 <button
                   type="button"
-                  onClick={() => updateField('is_paper', true)}
+                  onClick={() => navigateModalTab('paper')}
                   className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                    form.is_paper
+                    displayedModalTab === 'paper'
                       ? 'bg-[#A78BFA]/25 text-[#E9D5FF]'
                       : 'text-[#8E8E93] hover:text-[#D4D4D8]'
                   }`}
@@ -697,8 +1186,16 @@ export function NewTradeModal({
           </div>
         </div>
 
-        {/* Body */}
-        <form onSubmit={handleSubmit} className="grid flex-1 grid-cols-1 overflow-y-auto lg:grid-cols-12">
+        {/* Swipeable 3-Tab Body Carousel: Compare — Real Trade — Paper Trade */}
+        {(() => {
+          const renderTradeFormPanel = (panelMode: 'real' | 'paper', isActivePanel: boolean) => {
+            const panelIsPaper = panelMode === 'paper';
+            return (
+        <form
+          onSubmit={isActivePanel ? handleSubmit : (e) => e.preventDefault()}
+          noValidate={!isActivePanel}
+          className="grid min-h-full grid-cols-1 lg:grid-cols-12"
+        >
           {/* Left Form Columns */}
           <div className="space-y-5 p-6 lg:col-span-8">
             {carryForwardRule && !editingTrade && (
@@ -713,7 +1210,7 @@ export function NewTradeModal({
               </div>
             )}
 
-            {form.is_paper && (
+            {panelIsPaper && (
               <section className="glass-subcard space-y-2.5 rounded-lg border-[#A78BFA]/30 bg-[#A78BFA]/[0.06] p-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="text-[11px] font-semibold uppercase tracking-wider text-[#C4B5FD]">
@@ -782,7 +1279,7 @@ export function NewTradeModal({
               </div>
 
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                <div ref={tickerBoxRef} className="relative">
+                <div ref={isActivePanel ? tickerBoxRef : undefined} className="relative">
                   <label className={labelCls}>Ticker *</label>
                   <div className="flex items-center gap-1.5">
                     <input
@@ -792,14 +1289,25 @@ export function NewTradeModal({
                       placeholder="BTDR / IDIA"
                       value={form.ticker}
                       onFocus={() => {
-                        if (searchResults.length > 0 && form.ticker.trim().length >= 2) {
+                        if (form.ticker.trim().length === 0 && suggestedPicks.length > 0) {
+                          setHighlightedIdx(0);
+                          setSearchOpen(true);
+                        } else if (searchResults.length > 0 && form.ticker.trim().length >= 2) {
                           setSearchOpen(true);
                         }
                       }}
                       onChange={(e) => {
                         const nextVal = e.target.value.toUpperCase();
                         updateField('ticker', nextVal);
-                        if (nextVal.trim().length >= 2) {
+                        if (nextVal.trim().length === 0) {
+                          setSearchResults([]);
+                          if (suggestedPicks.length > 0) {
+                            setHighlightedIdx(0);
+                            setSearchOpen(true);
+                          } else {
+                            setSearchOpen(false);
+                          }
+                        } else if (nextVal.trim().length >= 2) {
                           setSearchOpen(true);
                         } else {
                           setSearchOpen(false);
@@ -807,6 +1315,27 @@ export function NewTradeModal({
                         }
                       }}
                       onKeyDown={(e) => {
+                        if (showSuggestedPicksDropdown) {
+                          if (e.key === 'ArrowDown') {
+                            e.preventDefault();
+                            setHighlightedIdx((idx) => (idx + 1) % suggestedPicks.length);
+                          } else if (e.key === 'ArrowUp') {
+                            e.preventDefault();
+                            setHighlightedIdx(
+                              (idx) => (idx - 1 + suggestedPicks.length) % suggestedPicks.length
+                            );
+                          } else if (e.key === 'Enter') {
+                            e.preventDefault();
+                            const chosen = suggestedPicks[highlightedIdx] || suggestedPicks[0];
+                            if (chosen) {
+                              applyComparedPick(chosen.candidate, chosen.manual, {
+                                recommendedNativeUsd: chosen.recommendedNativeUsd,
+                                betaStopPct: chosen.betaStopPct,
+                              });
+                            }
+                          }
+                          return;
+                        }
                         if (!searchOpen || searchResults.length === 0) return;
                         if (e.key === 'ArrowDown') {
                           e.preventDefault();
@@ -838,7 +1367,79 @@ export function NewTradeModal({
                     </button>
                   </div>
 
-                  {searchOpen && (searchingTickers || searchResults.length > 0) && (
+                  {isActivePanel && showSuggestedPicksDropdown && (
+                    <div className="absolute left-0 top-full z-50 mt-1 max-h-72 min-w-[310px] overflow-y-auto rounded-lg border border-white/15 bg-[#121216]/95 p-1 shadow-2xl backdrop-blur-xl sm:min-w-[360px]">
+                      <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] px-2.5 py-1.5 text-[10px]">
+                        <span className="inline-flex items-center gap-1 font-semibold uppercase tracking-wider text-[#30D158]">
+                          <Trophy className="h-3 w-3" />
+                          Suggested from Compare
+                        </span>
+                        <button
+                          type="button"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            setSearchOpen(false);
+                            navigateModalTab('compare');
+                          }}
+                          className="text-[#64D2FF] hover:underline"
+                        >
+                          Edit Compare →
+                        </button>
+                      </div>
+                      {suggestedPicks.map((pick, idx) => (
+                        <button
+                          key={pick.ticker}
+                          type="button"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            applyComparedPick(pick.candidate, pick.manual, {
+                              recommendedNativeUsd: pick.recommendedNativeUsd,
+                              betaStopPct: pick.betaStopPct,
+                            });
+                          }}
+                          onMouseEnter={() => setHighlightedIdx(idx)}
+                          className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
+                            idx === highlightedIdx
+                              ? 'bg-white/12 text-[#F5F5F7]'
+                              : 'text-[#D4D4D8] hover:bg-white/[0.07]'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              {pick.fitRank !== null && (
+                                <span className="rounded bg-[#30D158]/20 px-1.5 py-0.2 text-[9px] font-bold text-[#30D158]">
+                                  #{pick.fitRank} PICK
+                                </span>
+                              )}
+                              <span className="font-semibold text-[#F5F5F7]">{pick.ticker}</span>
+                              <span className="text-[10px] tabular-nums text-[#A1A1AA]">
+                                {formatPrice(pick.currentPrice, pick.currency)}
+                              </span>
+                            </div>
+                            <div className="truncate text-[10px] text-[#8E8E93]">
+                              {pick.sector || pick.companyName}
+                            </div>
+                          </div>
+                          <div className="shrink-0 text-right tabular-nums">
+                            <div
+                              className={`text-[10.5px] font-semibold ${
+                                pick.readinessScore >= 75 ? 'text-[#30D158]' : 'text-[#E5B84B]'
+                              }`}
+                            >
+                              {pick.readinessScore}/100
+                            </div>
+                            {pick.recommendedBaseUsd !== null && (
+                              <div className="text-[9.5px] text-[#8E8E93]">
+                                {formatMoney(pick.recommendedBaseUsd, baseCurrency, false, 0)}
+                              </div>
+                            )}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {isActivePanel && showYahooSearchDropdown && (
                     <div className="absolute left-0 top-full z-50 mt-1 max-h-64 min-w-[290px] overflow-y-auto rounded-lg border border-white/15 bg-[#121216]/95 p-1 shadow-2xl backdrop-blur-xl sm:min-w-[340px]">
                       {searchingTickers && searchResults.length === 0 ? (
                         <div className="flex items-center gap-2 px-2.5 py-2 text-[11px] text-[#8E8E93]">
@@ -2024,13 +2625,82 @@ export function NewTradeModal({
                   ? 'Saving...'
                   : editingTrade
                   ? 'Save Changes'
-                  : form.is_paper
+                  : panelIsPaper
                   ? 'Log Paper Trade'
                   : 'Log Swing Trade'}
               </button>
             </div>
           </aside>
         </form>
+            );
+          };
+
+          if (editingTrade?.ibkr_source) {
+            return (
+              <div className="min-h-0 flex-1 overflow-y-auto">
+                {renderTradeFormPanel('real', true)}
+              </div>
+            );
+          }
+
+          return (
+            <div
+              ref={modalCarouselRef}
+              {...modalCarouselHandlers}
+              className={`app-tab-snap-scroller flex min-h-0 flex-1 items-stretch ${
+                isDraggingModalTabs ? 'cursor-grabbing select-none' : ''
+              }`}
+            >
+              {MODAL_TABS.map((tab, idx) => {
+                const isCurr = idx === modalTabIndex;
+                const isNear =
+                  Math.abs(idx - modalTabIndex) <= 1 ||
+                  Math.abs(idx - modalPreviewIndex) <= 1;
+
+                return (
+                  <div
+                    key={tab}
+                    className={`app-tab-snap-panel h-full max-h-full min-h-0 overflow-x-hidden overflow-y-auto overscroll-y-contain ${
+                      isCurr && modalSlideDirection === 'next'
+                        ? 'tab-slide-next'
+                        : isCurr && modalSlideDirection === 'prev'
+                        ? 'tab-slide-prev'
+                        : ''
+                    }`}
+                    onAnimationEnd={() => {
+                      if (isCurr) clearModalSlideDirection();
+                    }}
+                  >
+                    {!isNear ? (
+                      <div className="h-40" aria-hidden="true" />
+                    ) : tab === 'compare' ? (
+                      <StockCompareView
+                        portfolio={portfolio}
+                        activeTrades={activeTrades}
+                        tickers={compareState.tickers}
+                        bundle={compareState.bundle}
+                        loading={compareLoading}
+                        error={compareError}
+                        manualChecklists={compareState.manualChecklists}
+                        preferences={compareState.preferences}
+                        ranking={compareRanking}
+                        onAddTicker={handleCompareAddTicker}
+                        onRemoveTicker={handleCompareRemoveTicker}
+                        onClearAll={handleCompareClearAll}
+                        onRefresh={() => void fetchCompareBundle(compareState.tickers, true)}
+                        onUpdateManual={handleCompareUpdateManual}
+                        onUpdatePreferences={handleCompareUpdatePreferences}
+                        onPickToLog={(cand, manual, opts) => applyComparedPick(cand, manual, opts)}
+                      />
+                    ) : (
+                      renderTradeFormPanel(tab, isCurr)
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })()}
       </div>
     </div>
   );

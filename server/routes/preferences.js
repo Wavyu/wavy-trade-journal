@@ -5,7 +5,107 @@ import express, { Router } from 'express';
 import { DATA_DIR, UPLOADS_DIR } from '../db.js';
 
 const UI_PREFS_PATH = path.join(DATA_DIR, 'ui-preferences.json');
+const COMPARE_STATE_PATH = path.join(DATA_DIR, 'compare-state.json');
 const MAX_BACKGROUND_BYTES = 20 * 1024 * 1024; // 20 MB
+
+const VALID_CORR_WINDOWS = new Set(['5d', '1m', '3m', '6m', '1y']);
+const VALID_RISK_PROFILES = new Set(['risk_off', 'balanced', 'growth']);
+
+const DEFAULT_COMPARE_STATE = {
+  tickers: [],
+  manualChecklists: {},
+  preferences: {
+    slotsToFill: null,
+    diversifySectors: true,
+    maxSwingPool: false,
+    riskProfile: 'balanced',
+    correlationPreference: -1,
+    correlationWindow: '6m',
+  },
+  bundle: null,
+};
+
+function normalizeCompareState(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const tickers = Array.isArray(src.tickers)
+    ? Array.from(
+        new Set(
+          src.tickers
+            .map((t) => String(t || '').trim().toUpperCase())
+            .filter(Boolean)
+        )
+      ).slice(0, 8)
+    : [];
+
+  const manualChecklists =
+    src.manualChecklists && typeof src.manualChecklists === 'object' && !Array.isArray(src.manualChecklists)
+      ? src.manualChecklists
+      : {};
+
+  const rawPrefs =
+    src.preferences && typeof src.preferences === 'object' && !Array.isArray(src.preferences)
+      ? src.preferences
+      : {};
+  const rawSlots = rawPrefs.slotsToFill;
+  const slotsToFill =
+    rawSlots !== null && rawSlots !== undefined && Number.isFinite(Number(rawSlots)) && Number(rawSlots) >= 1
+      ? Math.min(8, Math.round(Number(rawSlots)))
+      : null;
+  const rawCorr = Number(rawPrefs.correlationPreference);
+  const correlationPreference = Number.isFinite(rawCorr)
+    ? Math.max(-1, Math.min(1, rawCorr))
+    : DEFAULT_COMPARE_STATE.preferences.correlationPreference;
+
+  const preferences = {
+    slotsToFill,
+    diversifySectors:
+      typeof rawPrefs.diversifySectors === 'boolean'
+        ? rawPrefs.diversifySectors
+        : DEFAULT_COMPARE_STATE.preferences.diversifySectors,
+    maxSwingPool:
+      typeof rawPrefs.maxSwingPool === 'boolean'
+        ? rawPrefs.maxSwingPool
+        : DEFAULT_COMPARE_STATE.preferences.maxSwingPool,
+    riskProfile: VALID_RISK_PROFILES.has(rawPrefs.riskProfile)
+      ? rawPrefs.riskProfile
+      : DEFAULT_COMPARE_STATE.preferences.riskProfile,
+    correlationPreference,
+    correlationWindow: VALID_CORR_WINDOWS.has(rawPrefs.correlationWindow)
+      ? rawPrefs.correlationWindow
+      : DEFAULT_COMPARE_STATE.preferences.correlationWindow,
+  };
+
+  const bundle =
+    src.bundle && typeof src.bundle === 'object' && Array.isArray(src.bundle.candidates)
+      ? src.bundle
+      : null;
+
+  return {
+    tickers,
+    manualChecklists,
+    preferences,
+    bundle,
+  };
+}
+
+function readCompareState() {
+  try {
+    if (!fs.existsSync(COMPARE_STATE_PATH)) {
+      return normalizeCompareState(DEFAULT_COMPARE_STATE);
+    }
+    const raw = fs.readFileSync(COMPARE_STATE_PATH, 'utf8');
+    return normalizeCompareState(JSON.parse(raw));
+  } catch {
+    return normalizeCompareState(DEFAULT_COMPARE_STATE);
+  }
+}
+
+function writeCompareState(state) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const tmpPath = `${COMPARE_STATE_PATH}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), 'utf8');
+  fs.renameSync(tmpPath, COMPARE_STATE_PATH);
+}
 
 const MIME_TO_EXT = {
   'image/png': 'png',
@@ -208,6 +308,16 @@ router.delete('/background', (_req, res) => {
     backgroundImageName: null,
   };
   writePrefs(next);
+  res.json(next);
+});
+
+router.get('/compare', (_req, res) => {
+  res.json(readCompareState());
+});
+
+router.put('/compare', (req, res) => {
+  const next = normalizeCompareState(req.body);
+  writeCompareState(next);
   res.json(next);
 });
 

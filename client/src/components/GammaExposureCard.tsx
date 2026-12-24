@@ -908,6 +908,7 @@ export function GammaExposureCard({ ticker, autoLoadTicker }: GammaExposureCardP
           {/* Interactive TradingView-Style Continuous-Axis SVG Chart */}
           <div
             ref={chartHostRef}
+            data-no-tab-swipe="true"
             className={`group relative w-full select-none ${loading ? 'opacity-60' : ''}`}
             style={{ height: `${CHART_HEIGHT}px` }}
             onMouseLeave={() => {

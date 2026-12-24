@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { db } from '../db.js';
 import {
   getBenchmarkHistory,
+  getComparisonBundle,
   getFxRate,
   getGammaExposure,
   getSectorRotation,
@@ -126,6 +127,34 @@ router.get('/sectors', async (req, res) => {
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Sector rotation lookup failed';
     res.status(502).json({ error: msg });
+  }
+});
+
+router.post('/compare', async (req, res) => {
+  const body = req.body || {};
+  const tickers = Array.isArray(body.tickers) ? body.tickers : [];
+  const activeTickers = Array.isArray(body.activeTickers) ? body.activeTickers : [];
+  const forceRefresh = Boolean(body.refresh);
+
+  if (tickers.length === 0) {
+    return res.status(400).json({ error: 'At least one ticker symbol is required' });
+  }
+
+  try {
+    const baseCurrency = body.baseCurrency
+      ? normalizeCurrency(body.baseCurrency, getPortfolioBaseCurrency())
+      : getPortfolioBaseCurrency();
+    const bundle = await getComparisonBundle({
+      candidateTickers: tickers,
+      activeTickers,
+      baseCurrency,
+      forceRefresh,
+    });
+    res.json(bundle);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Stock comparison failed';
+    const status = msg.toLowerCase().includes('required') ? 400 : 502;
+    res.status(status).json({ error: msg });
   }
 });
 

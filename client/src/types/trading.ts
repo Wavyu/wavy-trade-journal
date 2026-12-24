@@ -410,6 +410,82 @@ export interface SectorRotationResponse {
   fetchedAt: string;
 }
 
+export type CorrelationWindowId = '5d' | '1m' | '3m' | '6m' | '1y';
+export type CompareRiskProfile = 'risk_off' | 'balanced' | 'growth';
+
+export interface CompareCandidateGex {
+  available: boolean;
+  regime: 'POSITIVE' | 'NEGATIVE' | 'NEUTRAL';
+  spotPrice: number;
+  gammaFlip: number | null;
+  putWall: number | null;
+  callWall: number | null;
+  totalNetGex: number;
+}
+
+export interface CompareCandidateData extends MarketSnapshot {
+  gex: CompareCandidateGex | null;
+}
+
+export interface CompareManualChecklist {
+  below_vrvp_poc: boolean;
+  bounce_5pct_confirmed: boolean;
+  market_structure: MarketStructure;
+  dd_score: number;
+  entry_line_type: EntryLineType;
+  historical_respects_count: number;
+}
+
+export interface ComparePreferences {
+  slotsToFill: number | null;
+  diversifySectors: boolean;
+  maxSwingPool: boolean;
+  riskProfile: CompareRiskProfile;
+  correlationPreference: number;
+  correlationWindow: CorrelationWindowId;
+}
+
+export interface CorrelationCell {
+  r: number | null;
+  overlapDays: number;
+}
+
+export interface CorrelationMatrix {
+  window: CorrelationWindowId;
+  tickers: string[];
+  cells: Record<string, Record<string, CorrelationCell>>;
+}
+
+export interface ComparisonBundleResponse {
+  candidates: CompareCandidateData[];
+  failed: Array<{ ticker: string; error: string }>;
+  activeTickers: string[];
+  correlationMatrices: Record<CorrelationWindowId, CorrelationMatrix>;
+  fetchedAt: string;
+}
+
+export interface PersistedCompareState {
+  tickers: string[];
+  manualChecklists: Record<string, CompareManualChecklist>;
+  preferences: ComparePreferences;
+  bundle: ComparisonBundleResponse | null;
+}
+
+export interface SuggestedTradePick {
+  ticker: string;
+  companyName: string;
+  sector: string;
+  currentPrice: number;
+  currency: string;
+  readinessScore: number;
+  fitRank: number | null; // 1, 2, ... if in the #1 winning combo; null otherwise
+  recommendedNativeUsd: number | null;
+  recommendedBaseUsd: number | null;
+  betaStopPct: number;
+  candidate: CompareCandidateData;
+  manual: CompareManualChecklist;
+}
+
 export type TradeFormData = Omit<
   Trade,
   | 'id'

@@ -184,4 +184,53 @@ describe('Persistent UI Preferences (Blur & Custom Background)', () => {
       await srv.close();
     }
   });
+
+  it('persists stock comparison shortlist, manual checklists, and preferences across server restarts', async () => {
+    const srv1 = await startTestServer();
+    try {
+      const initial = await (await fetch(`${srv1.baseUrl}/api/preferences/compare`)).json();
+      assert.deepEqual(initial.tickers, []);
+      assert.equal(initial.preferences.correlationWindow, '6m');
+      assert.equal(initial.preferences.correlationPreference, -1);
+
+      const saved = await (
+        await fetch(`${srv1.baseUrl}/api/preferences/compare`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            tickers: ['meta', 'AMD', 'JNJ', 'META'],
+            manualChecklists: {
+              META: { below_vrvp_poc: false, dd_score: 9 },
+            },
+            preferences: {
+              slotsToFill: 2,
+              diversifySectors: true,
+              maxSwingPool: true,
+              riskProfile: 'risk_off',
+              correlationPreference: -0.5,
+              correlationWindow: '1m',
+            },
+            bundle: null,
+          }),
+        })
+      ).json();
+      assert.deepEqual(saved.tickers, ['META', 'AMD', 'JNJ']);
+      assert.equal(saved.preferences.riskProfile, 'risk_off');
+      assert.equal(saved.preferences.correlationWindow, '1m');
+    } finally {
+      await srv1.close();
+    }
+
+    const srv2 = await startTestServer();
+    try {
+      const reloaded = await (await fetch(`${srv2.baseUrl}/api/preferences/compare`)).json();
+      assert.deepEqual(reloaded.tickers, ['META', 'AMD', 'JNJ']);
+      assert.equal(reloaded.manualChecklists.META.dd_score, 9);
+      assert.equal(reloaded.preferences.maxSwingPool, true);
+      assert.equal(reloaded.preferences.correlationPreference, -0.5);
+      assert.equal(reloaded.preferences.correlationWindow, '1m');
+    } finally {
+      await srv2.close();
+    }
+  });
 });

@@ -13,6 +13,8 @@ interface UseTabCarouselOptions<T extends string> {
   activeTab: T;
   onChangeTab: (tab: T) => void;
   disabled?: boolean;
+  insideDialog?: boolean;
+  outsideWheelScopeRef?: { current: HTMLElement | null };
 }
 
 const WHEEL_IDLE_RESET_MS = 140;
@@ -47,6 +49,8 @@ export function useTabCarousel<T extends string>({
   activeTab,
   onChangeTab,
   disabled = false,
+  insideDialog = false,
+  outsideWheelScopeRef,
 }: UseTabCarouselOptions<T>) {
   const activeIndex = Math.max(0, tabs.indexOf(activeTab));
   const [previewIndex, setPreviewIndex] = useState(activeIndex);
@@ -89,6 +93,12 @@ export function useTabCarousel<T extends string>({
   const disabledRef = useRef(disabled);
   disabledRef.current = disabled;
 
+  const insideDialogRef = useRef(insideDialog);
+  insideDialogRef.current = insideDialog;
+
+  const outsideWheelScopeRefRef = useRef(outsideWheelScopeRef);
+  outsideWheelScopeRefRef.current = outsideWheelScopeRef;
+
   const onChangeTabRef = useRef(onChangeTab);
   onChangeTabRef.current = onChangeTab;
 
@@ -120,7 +130,7 @@ export function useTabCarousel<T extends string>({
     setPreviewIndex(activeIndex);
     isCommittingRef.current = false;
     targetPanelRef.current = activeIndex;
-    if (prevIdx !== activeIndex && window.scrollY > 0) {
+    if (!insideDialogRef.current && prevIdx !== activeIndex && window.scrollY > 0) {
       window.scrollTo({ top: 0, behavior: 'auto' });
     }
   }, [carouselEl, activeIndex, syncCarouselToIndex]);
@@ -248,7 +258,14 @@ export function useTabCarousel<T extends string>({
       const el = carouselRef.current;
       if (!el || !target) return;
       if (el.contains(target)) return;
-      if (target.closest('.calendar-snap-scroller, [role="dialog"]') || document.querySelector('[role="dialog"]')) {
+      if (target.closest('[data-no-tab-swipe="true"]')) return;
+      if (insideDialogRef.current) {
+        const scope = outsideWheelScopeRefRef.current?.current;
+        if (!scope || !scope.contains(target)) return;
+      } else if (
+        target.closest('.calendar-snap-scroller, [role="dialog"]') ||
+        document.querySelector('[role="dialog"]')
+      ) {
         return;
       }
 
@@ -311,15 +328,15 @@ export function useTabCarousel<T extends string>({
   const handleMouseDragDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (disabledRef.current || e.pointerType !== 'mouse' || e.button !== 0) return;
     const target = e.target as HTMLElement | null;
-    if (
-      target?.closest(
-        '.calendar-snap-scroller, [role="dialog"], button, a, input, select, textarea, [contenteditable="true"], [role="slider"], .recharts-wrapper'
-      )
-    ) {
+    const blockSelector = insideDialogRef.current
+      ? '[data-no-tab-swipe="true"], button, a, input, select, textarea, [contenteditable="true"], [role="slider"], .recharts-wrapper'
+      : '.calendar-snap-scroller, [role="dialog"], [data-no-tab-swipe="true"], button, a, input, select, textarea, [contenteditable="true"], [role="slider"], .recharts-wrapper';
+    if (target?.closest(blockSelector)) {
       return;
     }
     const el = carouselRef.current;
-    if (!el || document.querySelector('[role="dialog"]')) return;
+    if (!el) return;
+    if (!insideDialogRef.current && document.querySelector('[role="dialog"]')) return;
     if (hasOverflowingHorizontalScrollAncestor(target, el)) return;
 
     mouseDragRef.current = {

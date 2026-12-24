@@ -55,8 +55,15 @@ function getHeatStyle(pct: number | null, scaleMax: number): { backgroundColor: 
   };
 }
 
+let cachedSectorRotation: { ts: number; data: SectorRotationResponse } | null = null;
+const CLIENT_SECTOR_CACHE_MS = 2 * 60 * 1000;
+
 export function SectorRotationCard({ sector }: SectorRotationCardProps) {
-  const [data, setData] = useState<SectorRotationResponse | null>(null);
+  const [data, setData] = useState<SectorRotationResponse | null>(() =>
+    cachedSectorRotation && Date.now() - cachedSectorRotation.ts < CLIENT_SECTOR_CACHE_MS
+      ? cachedSectorRotation.data
+      : null
+  );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [timeframe, setTimeframe] = useState<SectorRotationTimeframe>('1d');
@@ -64,11 +71,20 @@ export function SectorRotationCard({ sector }: SectorRotationCardProps) {
   const requestIdRef = useRef(0);
 
   const loadSectors = useCallback(async (refresh = false) => {
+    if (
+      !refresh &&
+      cachedSectorRotation &&
+      Date.now() - cachedSectorRotation.ts < CLIENT_SECTOR_CACHE_MS
+    ) {
+      setData(cachedSectorRotation.data);
+      return;
+    }
     const reqId = ++requestIdRef.current;
     setLoading(true);
     setError(null);
     try {
       const res = await api.getSectorRotation({ refresh });
+      cachedSectorRotation = { ts: Date.now(), data: res };
       if (requestIdRef.current === reqId) {
         setData(res);
       }
